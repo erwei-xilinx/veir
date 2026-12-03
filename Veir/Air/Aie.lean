@@ -194,6 +194,10 @@ structure EState where
   /-- A callee's arguments bound to a call's operands that are no register (T16). -/
   argSubst : Std.HashMap ValuePtr Arg := {}
   inlineDepth : Nat := 0
+  /-- Listing cores only (`coreListing`), not running them: a loop around lock operations with
+  bounds not known, and an `scf.if` around them, are laid out with their bounds or condition as a
+  marker. -/
+  listing : Bool := false
 
 abbrev EM := StateT EState (Except String)
 
@@ -233,12 +237,24 @@ def symProp (ctx : IRContext OpCode) (o : OperationPtr) (name : String) : Option
 and result types. Opaque values are named by it, so that the same op on the same inputs gives the
 same value in two versions of a design, and in each core that runs it (T16). -/
 def stableOpId (ctx : IRContext OpCode) (o : OperationPtr) : Nat :=
+  -- A memref type without its memory space: a cast between spaces names the same buffer (T16).
+  let dropSpace (t : String) : String :=
+    if !t.startsWith "memref<" || !t.endsWith ">" then t else
+    let inner := ((t.drop 7).dropEnd 1).toString
+    let parts := inner.splitOn ", "
+    match parts.getLast? with
+    | some last =>
+      let n := (last.splitOn " : ").head!
+      if parts.length > 1 && !n.isEmpty && n.all Char.isDigit then
+        s!"memref<{", ".intercalate parts.dropLast}>"
+      else t
+    | none => t
   let ty := o.getOpType! ctx
   let props := (Properties.toAttrDict ty (o.getProperties! ctx ty)).toArray.map
     fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
   let attrs := (o.getAttributes! ctx).entries.map fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
   let tys := (List.range (o.getNumResults! ctx)).map fun i =>
-    typeString ((ValuePtr.opResult ⟨o, i⟩).getType! ctx)
+    dropSpace (typeString ((ValuePtr.opResult ⟨o, i⟩).getType! ctx))
   (hash s!"{opName ctx o}|{(props.qsort (· < ·)).toList}|{attrs.toList}|{tys}").toNat
 
 /-- `aie.use_lock`: action 1 is `Release`, 2 is `AcquireGreaterEqual` (`AIEAttrs.td`);
@@ -704,6 +720,33 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
         let operands := o.getOperands! ctx
         if operands.size > 3 then
           throw "core: scf.for with iter_args around lock operations is not supported"
+        let es ← get
+        if es.listing && (operands.extract 0 3).any (constOf ctx · |>.isNone) then
+          -- Listing only: the bounds as a marker, the body laid out once.
+          let argIn (v : ValuePtr) : EM Arg := do
+            match constOf ctx v with
+            | some c => return .lit (intVal ctx v c)
+            | none =>
+              match es.argSubst[v]?, es.coreRegs[v]?, es.outerIvs[v]? with
+              | some a, _, _ => return a
+              | none, some r, _ => return .reg r
+              | none, none, some (c, lb, step, trips, w) => return .outerIv c lb step trips w
+              | none, none, none => throw "core: scf.for bound not computed in the core"
+          let bounds ← (operands.extract 0 3).mapM argIn
+          code := code.push (.exec #[.opaque 0 bounds #[] #[] #[]] es.coreNRegs #[] #[])
+          let c := counters
+          counters := counters + 1
+          code := code.push (.setc c 0)
+          let bodyStart := code.size
+          let some body := (o.getRegion! ctx 0).getFirstBlock! ctx | throw "core: empty scf.for"
+          let iv := (body.getArguments! ctx)[0]!
+          modify fun es => { es with coreRegs := es.coreRegs.insert iv es.coreNRegs, coreNRegs := es.coreNRegs + 1 }
+          let (code', fix', ctr') ← emit (blockOps ctx body).pop code fixups counters
+          code := code'
+          fixups := fix'
+          counters := ctr'
+          code := code.push (.loop c bodyStart)
+          continue
         let some lb := constOf ctx operands[0]! | throw "core: scf.for bounds must be constants"
         let some ub := constOf ctx operands[1]! | throw "core: scf.for bounds must be constants"
         let some st := constOf ctx operands[2]! | throw "core: scf.for bounds must be constants"
@@ -724,6 +767,25 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
         code := code.push (.loop c bodyStart)
       else if n == "scf.yield" then
         pure ()
+      else if n == "scf.if" && (← get).listing && (o.getNumResults! ctx) == 0 then
+        -- Listing only: the condition as a marker, then each region laid out in turn.
+        let es ← get
+        let cv := (o.getOperands! ctx)[0]!
+        let cond : Arg := match constOf ctx cv with
+          | some c => .lit (intVal ctx cv c)
+          | none => match es.argSubst[cv]?, es.coreRegs[cv]? with
+            | some a, _ => a
+            | none, some r => .reg r
+            | none, none => .lit .undef
+        code := code.push (.exec #[.opaque 1 #[cond] #[] #[] #[]] es.coreNRegs #[] #[])
+        for ri in [0:o.getNumRegions! ctx] do
+          if ri > 0 then code := code.push (.exec #[.opaque 2 #[] #[] #[] #[]] es.coreNRegs #[] #[])
+          let some blk := (o.getRegion! ctx ri).getFirstBlock! ctx | continue
+          let (code', fix', ctr') ← emit (blockOps ctx blk) code fixups counters
+          code := code'
+          fixups := fix'
+          counters := ctr'
+        code := code.push (.exec #[.opaque 3 #[] #[] #[] #[]] (← get).coreNRegs #[] #[])
       else if n == "cf.cond_br" || n == "scf.if" || n == "scf.while" then
         throw s!"core: '{n}' is not supported yet"
       else
@@ -824,6 +886,85 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
     | "aiex.dma_free_task" | "arith.constant" => pure ()
     | n => throw s!"runtime sequence: '{n}' is not supported yet"
 
+/-- The declarations cores refer to: tiles, locks, buffers, and funcs with a body (T16). -/
+def declare (ctx : IRContext OpCode) (o : OperationPtr) : EM Unit := do
+  match opName ctx o with
+  | "aie.tile" =>
+    let some c := propInt ctx o "col" | throw "aie.tile: no col"
+    let some r := propInt ctx o "row" | throw "aie.tile: no row"
+    modify fun st => { st with tiles := st.tiles.insert (.opResult ⟨o, 0⟩) (c, r) }
+  | "aie.lock" =>
+    let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.lock: unknown tile"
+    let id := (propInt ctx o "lockID").getD (-1)
+    let init := (propInt ctx o "init").getD 0
+    modify fun st => { st with
+      locks := st.locks.push (s!"lock ({c}, {r}) #{id}", init),
+      lockOf := st.lockOf.insert (.opResult ⟨o, 0⟩) st.locks.size }
+  | "aie.buffer" | "aie.external_buffer" =>
+    let nm := match findProp (unregProps ctx o) "sym_name" with
+      | some (.stringAttr s) => String.fromUTF8! s.value
+      | _ => "buffer"
+    let b ← newBuffer nm ((ValuePtr.opResult ⟨o, 0⟩).getType! ctx)
+    modify fun st => { st with bufOf := st.bufOf.insert (.opResult ⟨o, 0⟩) b }
+  | "func.func" =>
+    if ((o.getRegion! ctx 0).getFirstBlock! ctx).isSome then
+      if let some nm := symProp ctx o "sym_name" then
+        modify fun st => { st with funcs := st.funcs.insert nm o }
+  | _ => pure ()
+
+def showArg : Arg → String
+  | .reg r => s!"r{r}"
+  | .lit v => showVal v
+  | .outerIv c lb step trips w => s!"iv(c{c}, {lb}, {step}, {trips}, i{w})"
+
+def showArgs (xs : Array Arg) : String := ", ".intercalate (xs.toList.map showArg)
+def showRegs (xs : Array Nat) : String := ", ".intercalate (xs.toList.map (s!"r{·}"))
+def showBufs (xs : Array Nat) : String := ", ".intercalate (xs.toList.map (s!"b{·}"))
+
+/-- A core statement, as text: to compare two versions of a core (T16). Opaque ops and
+arithmetic are named by `stableOpId`. -/
+partial def showStmt : Stmt → String
+  | .arith _ op ins outs => s!"({showRegs outs}) = arith#{op}({showArgs ins})"
+  | .load b idx dst => s!"r{dst} = load b{b}[{showArgs idx}]"
+  | .store src b idx => s!"store {showArg src} -> b{b}[{showArgs idx}]"
+  | .copy a b => s!"copy b{a} -> b{b}"
+  | .forLoop iv w lb ub step body inits carried yields results =>
+    s!"for r{iv}:i{w} = {showArg lb} to {showArg ub} step {showArg step} iter({showRegs carried} = {showArgs inits})       \{ {"; ".intercalate (body.toList.map showStmt)} } yield({showArgs yields}) -> ({showRegs results})"
+  | .ifThen cond t e ty ey results =>
+    s!"if {showArg cond} \{ {"; ".intercalate (t.toList.map showStmt)} } yield({showArgs ty}) else       \{ {"; ".intercalate (e.toList.map showStmt)} } yield({showArgs ey}) -> ({showRegs results})"
+  | .opaque op ins rs ws outs =>
+    s!"({showRegs outs}) = opaque#{op}({showArgs ins}) reads({showBufs rs}) writes({showBufs ws})"
+
+def showInstr : Instr → String
+  | .acq l v => s!"acquire lock{l} {v}"
+  | .rel l v => s!"release lock{l} {v}"
+  | .eff op rs ws => s!"eff#{op} reads({showBufs rs}) writes({showBufs ws})"
+  | .exec stmts n rs ws => s!"exec[{n}] reads({showBufs rs}) writes({showBufs ws}) \{ {"; ".intercalate (stmts.toList.map showStmt)} }"
+  | .jmp t => s!"jmp {t}"
+  | .setc c v => s!"set c{c} = {v}"
+  | .loop c t => s!"loop c{c} -> {t}"
+  | .halt => "halt"
+
+/-- Every core of a device as its model program, each on its own (one refused does not stop the
+others): to compare two versions of a device core by core (T16). -/
+partial def coreListing (ctx : IRContext OpCode) (device : OperationPtr) :
+    Except String (Array (String × Except String (Array String))) := do
+  let some block := (device.getRegion! ctx 0).getFirstBlock! ctx | throw "aie.device: empty"
+  let ops := blockOps ctx block
+  let go : EM (Array (String × Except String (Array String))) := do
+    modify fun st => { st with listing := true }
+    for o in ops do declare ctx o
+    let mut out := #[]
+    for o in ops do
+      if opName ctx o != "aie.core" then continue
+      let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.core: unknown tile"
+      let res ← tryCatch (do let (code, _) ← coreCode ctx o; pure (Except.ok (code.map showInstr)))
+        (fun e => pure (Except.error e))
+      out := out.push (s!"core ({c}, {r})", res)
+    return out
+  let (res, _) ← go.run {}
+  return res
+
 /-- Read an `aie.device`. -/
 partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except String Model := do
   let some block := (device.getRegion! ctx 0).getFirstBlock! ctx | throw "aie.device: empty"
@@ -832,33 +973,13 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
     -- Declarations first, then programs, so that every reference resolves.
     for o in ops do
       match opName ctx o with
-      | "aie.tile" =>
-        let some c := propInt ctx o "col" | throw "aie.tile: no col"
-        let some r := propInt ctx o "row" | throw "aie.tile: no row"
-        modify fun st => { st with tiles := st.tiles.insert (.opResult ⟨o, 0⟩) (c, r) }
-      | "aie.lock" =>
-        let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.lock: unknown tile"
-        let id := (propInt ctx o "lockID").getD (-1)
-        let init := (propInt ctx o "init").getD 0
-        modify fun st => { st with
-          locks := st.locks.push (s!"lock ({c}, {r}) #{id}", init),
-          lockOf := st.lockOf.insert (.opResult ⟨o, 0⟩) st.locks.size }
-      | "aie.buffer" | "aie.external_buffer" =>
-        let nm := match findProp (unregProps ctx o) "sym_name" with
-          | some (.stringAttr s) => String.fromUTF8! s.value
-          | _ => "buffer"
-        let b ← newBuffer nm ((ValuePtr.opResult ⟨o, 0⟩).getType! ctx)
-        modify fun st => { st with bufOf := st.bufOf.insert (.opResult ⟨o, 0⟩) b }
+      | "aie.tile" | "aie.lock" | "aie.buffer" | "aie.external_buffer" | "func.func" => declare ctx o
       | "aie.shim_dma_allocation" =>
         let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.shim_dma_allocation: unknown tile"
         let some (.stringAttr s) := findProp (unregProps ctx o) "sym_name" | throw "shim_dma_allocation: no name"
         let mm2s := propInt ctx o "channel_dir" == some 1
         let ch := ((propInt ctx o "channel_index").getD 0).toNat
         modify fun st => { st with shimAlloc := st.shimAlloc.insert (String.fromUTF8! s.value) (c, r, mm2s, ch) }
-      | "func.func" =>
-        if ((o.getRegion! ctx 0).getFirstBlock! ctx).isSome then
-          if let some nm := symProp ctx o "sym_name" then
-            modify fun st => { st with funcs := st.funcs.insert nm o }
       | "aie.flow" =>
         let operands := o.getOperands! ctx
         let some (sc, sr) := (← get).tiles[operands[0]!]? | throw "aie.flow: unknown tile"

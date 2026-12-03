@@ -12,6 +12,7 @@
 // PASS-NEXT: no deadlock
 // PASS-NEXT: 1 distinct outcome(s) of host memory
 // PASS-NEXT: %arg0 = [0..63], %arg1 = [0..63]
+// PASS-NEXT: 1 distinct final content(s) of all buffers
 // PASS-NEXT: no race
 
 // DEAD: DEADLOCK: the runtime sequence cannot finish

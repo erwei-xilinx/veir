@@ -895,6 +895,22 @@ def cmdAie (args : Args) (file : String) : IO Bool := do
         let parts := (m.hostArgs.toList.zip o.toList).map fun (b, vs) =>
           s!"{m.buffers[b]!.1} = [{runs vs.toList}]"
         IO.println s!"    {", ".intercalate parts}"
+      -- Every buffer's final contents, as digests: to compare two versions of a design, also
+      -- inside the device (T16). Information only.
+      let mut digests : Array UInt64 := #[]
+      let mut contents : Array (Array (Array Val)) := #[]
+      for i in finals do
+        let st := c.states[i]!
+        if st.fault.isNone && st.rtPc ≥ m.runtime.size then
+          let d := st.mem.foldl (fun h a => a.foldl (fun h v => mixHash h (hash (showVal v))) (mixHash h 13)) 17
+          if !digests.contains d then
+            digests := digests.push d
+            contents := contents.push st.mem
+      IO.println s!"  {digests.size} distinct final content(s) of all buffers: {(digests.qsort (· < ·)).toList.take 8}"
+      if args.allOutcomes then
+        for mem in contents do
+          let parts := (List.range mem.size).map fun b => s!"{m.buffers[b]!.1} = [{runs mem[b]!.toList}]"
+          IO.println s!"    {", ".intercalate parts}"
       -- Races: in a reachable state, two agents' next steps touch one buffer, one writing.
       match (List.range c.states.size).findSome? fun i => (m.raceAt c.states[i]!).map (i, ·) with
       | some (i, (l1, l2, b)) =>

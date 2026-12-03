@@ -189,6 +189,11 @@ structure EState where
   /-- Pointer provenance in the core being compiled: the buffers a value (`!llvm.*`: a pointer,
   an aggregate holding one, a stack slot one was stored to) may point into. -/
   ptrBufs : Std.HashMap ValuePtr (Array Nat) := {}
+  /-- The device's funcs with a body, by name: a core's call to one runs its body (T16). -/
+  funcs : Std.HashMap String OperationPtr := {}
+  /-- A callee's arguments bound to a call's operands that are no register (T16). -/
+  argSubst : Std.HashMap ValuePtr Arg := {}
+  inlineDepth : Nat := 0
 
 abbrev EM := StateT EState (Except String)
 
@@ -211,6 +216,30 @@ def constOf (ctx : IRContext OpCode) (v : ValuePtr) : Option Int :=
       | _ => none
     else none
   | _ => none
+
+/-- A symbol an op names in property `name` (`sym_name`, `callee`), registered or not. -/
+def symProp (ctx : IRContext OpCode) (o : OperationPtr) (name : String) : Option String :=
+  let strip (x : String) : String := if x.startsWith "@" then (x.drop 1).toString else x
+  match o.getOpType! ctx, name with
+  | .func .func, "sym_name" => some (String.fromUTF8! (o.getProperties! ctx (OpCode.func .func)).sym_name.value)
+  | .func .call, "callee" => some (strip (o.getProperties! ctx (OpCode.func .call)).callee.value)
+  | _, _ =>
+    match findProp (unregProps ctx o) name with
+    | some (.stringAttr a) => some (String.fromUTF8! a.value)
+    | some (.flatSymbolRefAttr a) => some (strip a.value)
+    | _ => none
+
+/-- What an op computes, independent of where it is in the IR: its name, properties, attributes
+and result types. Opaque values are named by it, so that the same op on the same inputs gives the
+same value in two versions of a design, and in each core that runs it (T16). -/
+def stableOpId (ctx : IRContext OpCode) (o : OperationPtr) : Nat :=
+  let ty := o.getOpType! ctx
+  let props := (Properties.toAttrDict ty (o.getProperties! ctx ty)).toArray.map
+    fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let attrs := (o.getAttributes! ctx).entries.map fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let tys := (List.range (o.getNumResults! ctx)).map fun i =>
+    typeString ((ValuePtr.opResult ⟨o, i⟩).getType! ctx)
+  (hash s!"{opName ctx o}|{(props.qsort (· < ·)).toList}|{attrs.toList}|{tys}").toNat
 
 /-- `aie.use_lock`: action 1 is `Release`, 2 is `AcquireGreaterEqual` (`AIEAttrs.td`);
 `Acquire` (0) is not used on AIE2P (T1). -/
@@ -401,6 +430,9 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
       match constOf ctx v with
       | some c => return .lit (intVal ctx v c)
       | none =>
+        match st.argSubst[v]? with
+        | some a => return a
+        | none =>
         match regs[v]? with
         | some r => return .reg r
         | none =>
@@ -425,6 +457,9 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         match constOf ctx v with
         | some c => pure (Arg.lit (intVal ctx v c))
         | none =>
+          match (← get).argSubst[v]? with
+          | some a => pure a
+          | none =>
           match rs[v]? with
           | some r => pure (.reg r)
           | none =>
@@ -442,7 +477,7 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         regs := regs.insert (.opResult ⟨o, i⟩) outs[i]!
         setProv (.opResult ⟨o, i⟩) inProv
       nregs := nregs + outs.size
-      out := out.push (.arith (fun rs => evalArith ctx o rs) o.id ins outs)
+      out := out.push (.arith (fun rs => evalArith ctx o rs) (stableOpId ctx o) ins outs)
     else if n == "memref.load" then
       let operands := o.getOperands! ctx
       let b ← bufOf operands[0]!
@@ -528,6 +563,62 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         setProv (.opResult ⟨o, i⟩) (unionBufs pv pe)
       nregs := nregs + results.size
       out := out.push (.ifThen cond thenS elseS thenY elseY results)
+    else if (n == "memref.cast" || n == "memref.memory_space_cast") &&
+        (st.bufOf[(o.getOperands! ctx)[0]!]?).isSome then
+      -- T16: a cast names the buffer its operand names.
+      let b := st.bufOf[(o.getOperands! ctx)[0]!]?.getD 0
+      modify fun es => { es with bufOf := es.bufOf.insert (.opResult ⟨o, 0⟩) b }
+    else if n == "func.call" && ((symProp ctx o "callee").bind (st.funcs[·]?)).isSome then
+      -- T16: a call to a func with a body runs that body, its arguments bound to the operands.
+      let callee := (symProp ctx o "callee").getD ""
+      let f := st.funcs[callee]?.getD o
+      if st.inlineDepth ≥ 16 then throw s!"core: calls to @{callee} nest deeper than 16"
+      let some body := (f.getRegion! ctx 0).getFirstBlock! ctx | throw s!"core: @{callee} has no body"
+      let operands := o.getOperands! ctx
+      let fargs := body.getArguments! ctx
+      if fargs.size != operands.size then throw s!"core: a call to @{callee} with the wrong number of operands"
+      for a in fargs, v in operands do
+        if isMemRefType (v.getType! ctx) then
+          let b ← bufOf v
+          modify fun es => { es with bufOf := es.bufOf.insert a b }
+        else
+          let x ← argOf v
+          match x with
+          | .reg r =>
+            regs := regs.insert a r
+            modify fun es => { es with argSubst := es.argSubst.erase a }
+          | x => modify fun es => { es with argSubst := es.argSubst.insert a x }
+        modify fun es => { es with ptrBufs := es.ptrBufs.erase a }
+        setProv a (provOf v)
+      let ops := blockOps ctx body
+      let (bodyOps, ret) := match ops.back? with
+        | some r => if opName ctx r == "func.return" then (ops.pop, (r.getOperands! ctx)) else (ops, #[])
+        | none => (ops, #[])
+      modify fun es => { es with inlineDepth := es.inlineDepth + 1 }
+      let (stmts, regs', nregs', rs, ws) ← compileStmts ctx bodyOps regs nregs
+      modify fun es => { es with inlineDepth := es.inlineDepth - 1 }
+      regs := regs'
+      nregs := nregs'
+      out := out ++ stmts
+      reads := reads ++ rs
+      writes := writes ++ ws
+      for rv in ret, i in [0:ret.size] do
+        let res : ValuePtr := .opResult ⟨o, i⟩
+        let es ← get
+        if isMemRefType (rv.getType! ctx) then
+          let some b := es.bufOf[rv]? | throw s!"core: @{callee} returns a memref that is not an aie.buffer"
+          modify fun es => { es with bufOf := es.bufOf.insert res b }
+        else
+          match constOf ctx rv, es.argSubst[rv]?, regs[rv]? with
+          | some c, _, _ => modify fun es => { es with argSubst := es.argSubst.insert res (.lit (intVal ctx rv c)) }
+          | none, some a, _ => modify fun es => { es with argSubst := es.argSubst.insert res a }
+          | none, none, some r => regs := regs.insert res r
+          | none, none, none =>
+            match es.outerIvs[rv]? with
+            | some (c, lb, step, trips, w) =>
+              modify fun es => { es with argSubst := es.argSubst.insert res (.outerIv c lb step trips w) }
+            | none => throw s!"core: @{callee} returns a value that is not computed in it"
+        setProv res (provOf rv)
     else
       let operands := o.getOperands! ctx
       -- Escapes the provenance does not follow.
@@ -563,7 +654,7 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         regs := regs.insert r outs[i]!
         if llvmTyped ctx r || addressToInt n then setProv r inProv
       nregs := nregs + outs.size
-      out := out.push (.opaque o.id ins rs ws outs)
+      out := out.push (.opaque (stableOpId ctx o) ins rs ws outs)
       reads := reads ++ rs
       writes := writes ++ ws
   return (out, regs, nregs, reads, writes)
@@ -764,6 +855,10 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
         let mm2s := propInt ctx o "channel_dir" == some 1
         let ch := ((propInt ctx o "channel_index").getD 0).toNat
         modify fun st => { st with shimAlloc := st.shimAlloc.insert (String.fromUTF8! s.value) (c, r, mm2s, ch) }
+      | "func.func" =>
+        if ((o.getRegion! ctx 0).getFirstBlock! ctx).isSome then
+          if let some nm := symProp ctx o "sym_name" then
+            modify fun st => { st with funcs := st.funcs.insert nm o }
       | "aie.flow" =>
         let operands := o.getOperands! ctx
         let some (sc, sr) := (← get).tiles[operands[0]!]? | throw "aie.flow: unknown tile"
@@ -809,10 +904,9 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
       | "aie.runtime_sequence" => runtimeSeq ctx o
       | "aie.tile" | "aie.lock" | "aie.buffer" | "aie.external_buffer" | "aie.shim_dma_allocation"
       | "aie.flow" | "aie.packet_flow" | "aie.end" | "air.channel" | "aie.logical_tile" => pure ()
-      -- A function the cores call: its body is not modeled (a call is opaque, D22).
-      | "func.func" =>
-        if (o.getRegion! ctx 0).getFirstBlock! ctx |>.isSome then
-          throw "aie.device: a func.func with a body is not supported (calls are opaque, D22)"
+      -- A function the cores call: a call to one with a body runs the body (T16); one without
+      -- is opaque (D22).
+      | "func.func" => pure ()
       | n => throw s!"aie.device: '{n}' is not supported yet"
   let ((), st) ← go.run {}
   -- Routes: each sending channel to every channel its flows reach.

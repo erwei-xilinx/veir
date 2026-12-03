@@ -474,6 +474,93 @@ def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
       mem := mem.insert (b, q) v
     return s.putMem mem
 
+/-! ### Do the effects stay within the footprints?
+
+`Chan.deterministic` and the race checks assume the effects are framed by the footprints
+(`Chan.LFramed`): a label changes only what its footprint writes, and what it writes depends only
+on what its footprint reads. `fireLabel` is not proven to be. `framingCheck` tests it on one
+execution: before each label, it compares the state after the label with the state before, and
+with the state after the label run on a copy whose locations the footprint does not read were
+changed. A test on the states that execution reaches, not a proof. -/
+
+/-- A part of the state, as the footprints name it: memory, a slot of an element in flight, an
+event's result (`resultBuf`, by event), an issue's offset (its event's result). -/
+inductive StateKey where
+  | mem (b : Nat) (q : Int)
+  | slot (k : Nat)
+  | result (e i : Nat)
+  | shift (v : Nat)
+deriving BEq, Hashable, Repr
+
+def StateKey.loc (ip : IProgram) : StateKey → Loc
+  | .mem b q => (b, q)
+  | .slot k => (ip.slotBuf, (k : Int))
+  | .result e _ => (ip.resultBuf, (e : Int))
+  | .shift v => (ip.resultBuf, (v : Int))
+
+def LState.parts (s : LState) : Std.HashMap StateKey Val := Id.run do
+  let mut out : Std.HashMap StateKey Val := {}
+  for ((b, q), x) in s.m.mem.toList do out := out.insert (.mem b q) x
+  for (k, x) in s.slots.toList do out := out.insert (.slot k) x
+  for ((e, i), x) in s.m.results.toList do out := out.insert (.result e i) x
+  for (v, n) in s.shifts.toList do out := out.insert (.shift v) (.rv (.int 64 (.val (BitVec.ofInt 64 n))))
+  return out
+
+/-- A different value, for the copy. -/
+def perturb (x : Val) : Val := .opaque 4000000000 (hash (showVal x) + 7)
+
+/-- `s` with every part the predicate does not keep changed. -/
+def LState.perturbed (s : LState) (keep : StateKey → Bool) : LState :=
+  { s with
+    m := { s.m with
+      mem := s.m.mem.fold (fun acc (b, q) x => acc.insert (b, q) (if keep (.mem b q) then x else perturb x)) {},
+      results := s.m.results.fold (fun acc (e, i) x => acc.insert (e, i) (if keep (.result e i) then x else perturb x)) {} },
+    slots := s.slots.fold (fun acc k x => acc.insert k (if keep (.slot k) then x else perturb x)) {},
+    shifts := s.shifts.fold (fun acc v n => acc.insert v (if keep (.shift v) then n else n + 1000003)) {} }
+
+/-- What `framingCheck` found wrong with one label. -/
+structure FramingIssue where
+  label : Chan.Label
+  msg : String
+
+/-- `fireLabel` on the execution `t`, label by label, against the footprints `fp`. -/
+def IProgram.framingCheck (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (fp : Chan.RFp) (t : List Chan.Label) : List FramingIssue := Id.run do
+  let mut s : LState := { m := ip.initState }
+  let mut out : List FramingIssue := []
+  for l in t do
+    if s.m.fault.isSome then break
+    let after := ip.fireLabel ctx ca cm s l
+    -- A fault ends the execution; what the state holds then does not matter.
+    if after.m.fault.isSome then
+      if (ip.fireLabel ctx ca cm (s.perturbed fun k => Chan.lreadsBR fp l (k.loc ip)) l).m.fault.isNone then
+        out := out ++ [{ label := l, msg := "faults on one state and not on the other: it reads outside its footprint" }]
+      break
+    let before := s.parts
+    let now := after.parts
+    let writes (k : StateKey) : Bool := Chan.lwritesBR fp l (k.loc ip)
+    let reads (k : StateKey) : Bool := Chan.lreadsBR fp l (k.loc ip)
+    -- What changed: in either, with different values.
+    let changed := (before.toList.filterMap fun (k, x) => if now[k]? != some x then some k else none) ++
+      (now.toList.filterMap fun (k, _) => if before.contains k then none else some k)
+    for k in changed do
+      if !writes k then
+        out := out ++ [{ label := l, msg := s!"changes {repr k}, which its footprint does not write" }]
+    for b in after.m.freed.toList do
+      if !s.m.freed.contains b && !(fp l).any (fun a => a.buf == b && a.kind == .write) then
+        out := out ++ [{ label := l, msg := s!"deallocates buffer {b}, which its footprint does not write" }]
+    -- What it writes, from a state that differs only where its footprint does not read.
+    let after' := ip.fireLabel ctx ca cm (s.perturbed reads) l
+    if after.m.fault.isSome != after'.m.fault.isSome then
+      out := out ++ [{ label := l, msg := "faults on one state and not on the other: it reads outside its footprint" }]
+    else
+      let now' := after'.parts
+      for k in changed do
+        if writes k && now[k]? != now'[k]? then
+          out := out ++ [{ label := l, msg := s!"writes {repr k} from something its footprint does not read" }]
+    s := after
+  return out
+
 /-- The event a label belongs to, for grouping messages. -/
 def ChanModel.owner (cm : ChanModel) : Chan.Label → Nat
   | .start v | .finish v => v

@@ -60,6 +60,9 @@ Commands:
   aie-cores <file>     C6: each core of every aie.device as the model's program (T16:
                        calls to funcs with a body inlined), to compare two versions
                        of a device core by core
+  framing <file>       test that each label's effect stays within its footprint, on the
+                       executions the model proposes (not a proof: Chan.LFramed is assumed
+                       by the proven checks)
   outcome <file>       C6: one complete run's host memory per function, printed as
                        `aie` prints it (for a race-free program, its only outcome)
 
@@ -808,6 +811,36 @@ def hostOutcome (ip : IProgram) (s : MState) : String :=
       s!"%arg{j} = [{runs ((List.range n).map fun (q : Nat) => s.mem[(b, (Int.ofNat q))]?.getD .undef)}]"
     ", ".intercalate parts
 
+/-- `framing`: `IProgram.framingCheck` on the execution of every order of the puts (D52). -/
+def cmdFraming (args : Args) (file : String) : IO Bool := do
+  let (ctx, top) ← load args file
+  let mut clean := true
+  for func in topLevelFuncs ctx.raw top do
+    let name := funcName ctx.raw func
+    let (ip, _) ← extractRunning args ctx.raw func (runScalars args)
+    let .ok ca := ip.analyzeChannels | IO.println s!"@{name}: not covered"; continue
+    let .ok orders := ip.putOrders ca | IO.println s!"@{name}: not covered"; continue
+    let (fps0, _) := ip.footprintsR ctx.raw
+    let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({kindName ip.prog.events[v]!.kind})"
+    let mut labels := 0
+    let mut issues : List String := []
+    for o in orders do
+      let .ok cm := ip.chanModel ca o | continue
+      let fp := ip.labelRFp ca cm fps0
+      let cv := cm.verdict fp (checkRaces := false)
+      if cv.completes != some true then continue
+      labels := labels + cv.trace.length
+      for i in ip.framingCheck ctx.raw ca cm fp cv.trace do
+        let line := s!"  {cm.labelName eventAt i.label}: {i.msg}"
+        if !issues.contains line then issues := issues ++ [line]
+    if issues.isEmpty then
+      IO.println s!"@{name}: every effect within its footprint, on {labels} label(s)"
+    else
+      clean := false
+      IO.println s!"@{name}: {issues.length} effect(s) outside their footprints"
+      for l in issues.take 20 do IO.println l
+  return clean
+
 /-- C6 phase 2: one complete run's host memory. For a program `races` finds race-free and
 deadlock-free, it is the only outcome (`deterministic`, C3). -/
 def cmdOutcome (args : Args) (file : String) : IO Unit := do
@@ -970,6 +1003,7 @@ def main (argv : List String) : IO UInt32 := do
       | "run", [f] => cmdRun args f; return 0
       | "reduce", [f] => cmdReduce args f; return 0
       | "races", [f] => return if ← cmdRaces args f then 0 else 1
+      | "framing", [f] => return if ← cmdFraming args f then 0 else 1
       | "template", [f] => cmdTemplate args f; return 0
       | "check", [a, b] => return if ← cmdCheck args a b then 0 else 1
       | "aie", [f] => return if ← cmdAie args f then 0 else 1

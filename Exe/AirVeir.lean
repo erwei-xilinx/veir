@@ -238,10 +238,11 @@ def extractOrThrow (ctx : IRContext OpCode) (func : OperationPtr) (scalars : Lis
 
 /-- Instantiate with run-time control flow (D59, `Veir.Air.Running`), on the memref contents given;
 also returns the line saying what is known of the decisions, if there are any. -/
-def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (scalars : List (Option Int))
-    (partialOk : Bool := false) : IO (IProgram × Option String) := do
+def extractRunningOnce (args : Args) (ctx : IRContext OpCode) (func : OperationPtr)
+    (scalars : List (Option Int)) (partialOk : Bool) (keepShared : List OperationPtr) :
+    IO (IProgram × Option String) := do
   let name := funcName ctx func
-  match instantiateRunning ctx func scalars args.argData with
+  match instantiateRunning ctx func scalars args.argData (keepShared := keepShared) with
   | .error e => throw (IO.userError s!"@{name}: {e}")
   | .ok (ip, _, status) =>
     unless ip.prog.graph.forwardB do
@@ -279,7 +280,47 @@ def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) 
           execution reads them is not established ({why}), so the verdicts below are for this control flow"
     return (ip, line)
 
-/-- `run` takes missing scalar arguments to be 0. -/
+/-- D72: the allocs whose copies, on some order of the puts (D52), are not shown written before
+they are read. A model that cannot be built, or does not complete, shows none of them. -/
+def unkilledAllocs (ctx : IRContext OpCode) (ip : IProgram) : List OperationPtr := Id.run do
+  let all := (ip.scratchCopies.toList.map (·.2)).eraseDups
+  let .ok ca := ip.analyzeChannels | return all
+  let .ok orders := ip.putOrders ca | return all
+  let (fps0, _) := ip.footprintsR ctx
+  let mut out : List OperationPtr := []
+  for o in orders do
+    let .ok cm := ip.chanModel ca o | return all
+    let fp := ip.labelRFp ca cm fps0
+    let cv := cm.verdict fp (checkRaces := false)
+    if cv.completes != some true then return all
+    out := (out ++ cm.unkilled ip fp cv.trace).eraseDups
+  return out
+
+/-- `extractRunningOnce`, with each core's copy of a scratch buffer (D72) where every copy is
+written before it is read; the other allocs are kept shared, and the program extracted again. -/
+def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (scalars : List (Option Int))
+    (partialOk : Bool := false) : IO (IProgram × Option String) := do
+  let mut keep : List OperationPtr := []
+  -- Each round keeps at least one more alloc shared, or ends.
+  for _ in [0:(nestedOps ctx func).size + 1] do
+    let (ip, line) ← extractRunningOnce args ctx func scalars partialOk keep
+    if ip.scratchCopies.isEmpty then
+      let note := if keep.isEmpty then none else
+        some s!"  D72: {keep.length} buffer(s) outside a herd shared by its cores: a copy per core \
+          is not shown to be written before it is read"
+      return (ip, match line, note with
+        | some l, some n => some (l ++ "\n" ++ n)
+        | l, n => l <|> n)
+    let bad := unkilledAllocs ctx ip
+    if bad.isEmpty then
+      let n := (ip.scratchCopies.toList.map (·.2)).eraseDups.length
+      let note := s!"  D72: {n} buffer(s) outside a herd, one copy per core: every copy is written \
+        before it is read (proven on this execution, Chan.killsBeforeUse_of_killsOk), so its \
+        contents before are never seen (Chan.scratch_irrelevant)\
+        {if keep.isEmpty then "" else s!"; {keep.length} other(s) shared by the cores: a copy per core is not shown to be written before it is read"}"
+      return (ip, some (match line with | some l => l ++ "\n" ++ note | none => note))
+    keep := keep ++ bad
+  throw (IO.userError s!"@{funcName ctx func}: internal error: D72 did not settle")
 def runScalars (args : Args) : List (Option Int) :=
   (args.scalarArgs.getD []).map (fun x => some (x.getD 0)) ++ List.replicate 64 (some 0)
 

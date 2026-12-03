@@ -24,7 +24,7 @@ on:
 | Kind | What | Files |
 | --- | --- | --- |
 | **Semantics (definitions)** | Events with dependencies (`Events.lean`); stream elements of channels and DMAs, their labels and when each may fire (`ChanSem.lean`: `En`, `Run`); what each label does to memory (`ChanMem.lean`: `MemSpec`); the AIE target's step function (`Aie.lean`: `Model.steps`, `settle`; `AieCert.lean`: `post`, `Reach`) | as listed |
-| **Proven (Lean kernel, no `sorry`)** | the theorems below, about those definitions | `DepGraph`, `Events`, `Race`, `Determinism`, `Schedule`, `Pattern`, `ChanSem`, `ChanMem`, `ChanFast`, `ChanDecide`, `AieCert` |
+| **Proven (Lean kernel, no `sorry`)** | the theorems below, about those definitions | `DepGraph`, `Events`, `Race`, `Determinism`, `Schedule`, `Pattern`, `ChanSem`, `ChanMem`, `ChanFast`, `ChanDecide`, `ChanScratch`, `AieCert` |
 | **Trusted glue (tested, not proven)** | turning IR into the model: events, loops and hierarchy instances (`Instance.lean`), channel endpoints (`Channels.lean`), elements and footprints (`ChanGlue.lean`), rounds of instantiation on run-time control flow (`Running.lean`), the AIE model from `aie.device` (`Aie.lean`: `extract`); running atomic event bodies (`finishExecute`, `finishDma` for run-time patterns) | as listed |
 
 What the proven checks give, for any program the glue accepts:
@@ -311,6 +311,8 @@ None uses `Lean.ofReduceBool` or an axiom of this development.
 | `Chan.raceFree_of_racesOkE` | the same scan with orders from the event graph (`finishersL`, `startersL`, `hb_finish_start`) and short label paths (`localReach`): no matrix over every label | — |
 | `Chan.scanOk_sound` | one location's scan orders every conflicting pair, by transitivity | — |
 | `Chan.outcome_uniqueH` | the end-to-end statement of the fast checks | `WF`, `LFramed` |
+| `Chan.scratch_irrelevant`, `Chan.Run.scratch_irrelevant` (`ChanScratch.lean`) | a buffer whose every read comes after a write of that element (`KillsBeforeUse`) can start with any contents: nothing outside it changes, in any execution (D72) | `LFramed` |
+| `Chan.killsBeforeUse_of_killsOk` | the check of `KillsBeforeUse` on one execution, with orders from a sound `reach`, is sound | — |
 | `ArgSplit.reps_cover` | for every value in an argument's range, one of the values tried compares with every constant (`<`, `=`) as it does | — |
 | `ArgSplit.eval_invariant`, `eval_invariant'` | then `arith.cmpi`'s signed and equality predicates (`IntPred.eval`) give the same result on both, the argument on either side | — |
 | `ArgSplit.combos_cover` | with several arguments, every tuple of values has its classes among the tuples tried | — |

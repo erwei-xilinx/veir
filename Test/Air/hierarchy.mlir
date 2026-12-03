@@ -39,8 +39,8 @@
 // INTERP-NEXT:  race-free: every execution ends with this memory
 // INTERP-LABEL: @rank_talk: %arg0 = [1001 : i32, 1000 : i32, 2 : i32, 3 : i32]
 
-// Decision D47 -- an L1 buffer outside the herd, used whole by every tile, is one buffer (D46 = A):
-// the tiles race. AIR privatises it per core (AIR-023), a hack.
-// RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d47_herd_scratch.mlir 2>/dev/null | filecheck %s --check-prefix=SCRATCH
-// SCRATCH: @herd_scratch: 4 event(s), 2 buffer(s), 1 race(s)
-// SCRATCH:      race: {{.*}} between finish of event 1 (iteration [0, 0]) (a synchronous op) and finish of event 2 (iteration [1, 0]) (a synchronous op)
+// Decision D47, as D72 refines it -- an L1 buffer outside the herd that every tile fills before
+// reading it is a copy per tile: the tiles do not race.
+// RUN: air-veir races --allow-unregistered-dialect %S/Inputs/d47_herd_scratch.mlir 2>/dev/null | filecheck %s --check-prefix=SCRATCH
+// SCRATCH: @herd_scratch: 4 event(s), 4 buffer(s), 0 race(s)
+// SCRATCH-NEXT: D72: 1 buffer(s) outside a herd, one copy per core

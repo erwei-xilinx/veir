@@ -142,6 +142,8 @@ structure IProgram where
   it says which parts of the program the input reached. -/
   branches : Array (String × Nat × List Nat) := #[]
   sample : SampleInfo := {}
+  /-- D72: each core's copy of a scratch buffer, with the alloc it copies. -/
+  scratchCopies : Array (Nat × OperationPtr) := #[]
 deriving Inhabited
 
 /-- Whether every decision's value was known, so the whole program was instantiated. -/
@@ -207,6 +209,19 @@ structure IState where
   /-- The frames (symbolic iterations and their places in the path) of the last parallel loop's
   iterations, in order: its reduction folds each iteration's value in that iteration's frame. -/
   iterFrames : List (List (Nat × Nat) × List Nat) := []
+  /-- D72: the `memref.alloc` that made each buffer. -/
+  allocOf : Std.HashMap Nat OperationPtr := {}
+  /-- D72: the ops of the function, to find the users of an alloc. -/
+  funcOps : Array OperationPtr := #[]
+  /-- D72: for each alloc asked about, the herds whose cores each get a copy of its buffer
+  (`none`: the buffer is one the cores share). -/
+  scratchOf : Std.HashMap OperationPtr (Option (List OperationPtr)) := {}
+  /-- D72: allocs kept shared, because a copy was not shown to be written before it is read. -/
+  keepShared : List OperationPtr := []
+  /-- D72 is not applied: every buffer outside a herd is shared. -/
+  noScratch : Bool := false
+  /-- D72: each core's copy of a scratch buffer, with the alloc it copies. -/
+  scratchCopies : Array (Nat × OperationPtr) := #[]
 
 abbrev IM := StateT IState (Except String)
 
@@ -620,6 +635,7 @@ def captureBody (ctx : IRContext OpCode) (what : String) (ops : Array OperationP
           symmetricBuffer inner s!"alloc in event {id}{pathStr path}" ty path
         else newBufferI s!"alloc in event {id}{pathStr path}" ty dims
       recordRefeed ctx inner nb s!"alloc in event {id}{pathStr path}"
+      modify fun st => { st with allocOf := st.allocOf.insert nb inner }
       allocBufs := allocBufs.insert inner nb
       localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) nb
     else if viewOps.contains iname then
@@ -881,6 +897,73 @@ def denseIntList (a : Option Attribute) (n : Nat) : Option (List Int) := do
     let v ← inner.trimAscii.toString.toInt?
     pure (List.replicate n v)
 
+/-- The ops nested in an op's regions, in program order. -/
+partial def nestedOps (ctx : IRContext OpCode) (op : OperationPtr) : Array OperationPtr := Id.run do
+  let mut out := #[]
+  for r in [0:op.getNumRegions! ctx] do
+    -- AIR's regions have one block.
+    let some b := (op.getRegion! ctx r).getFirstBlock! ctx | continue
+    for o in blockOps ctx b do
+      out := out.push o
+      out := out ++ nestedOps ctx o
+  return out
+
+/-- D72: the herds whose cores each get a copy of the buffer `alloc` makes, or `none` when the
+cores share it (D46). A copy per core needs:
+- an L1 buffer (memory space 2);
+- its only users outside the herds: `memref.dealloc`s and, through the `air.execute` that
+  allocates it and the `args` of launches and segments, herds that take it whole;
+- in each such herd, no channel both put and got, so the cores do not wait for each other.
+That each core writes what it reads before reading it is checked on the model
+(`Chan.KillsBeforeUse`); when that fails, the buffer is kept shared (`IState.keepShared`). -/
+def scratchHerds (ctx : IRContext OpCode) (alloc : OperationPtr) : IM (Option (List OperationPtr)) := do
+  let st ← get
+  if let some r := st.scratchOf[alloc]? then return r
+  let r : Option (List OperationPtr) := Id.run do
+    if st.noScratch || st.keepShared.contains alloc then return none
+    let v := ValuePtr.opResult ⟨alloc, 0⟩
+    let some ty := (parseMemRefType (typeString (v.getType! ctx)) [] false).toOption | return none
+    if ty.space != 2 then return none
+    let mut herds : List OperationPtr := []
+    let mut todo : List ValuePtr := [v]
+    -- Each value is a result or block argument further out than the last: the walk ends.
+    for _ in [0:st.funcOps.size + 1] do
+      let some w := todo.head? | break
+      todo := todo.tail
+      for o in st.funcOps do
+        let operands := o.getOperands! ctx
+        for j in [0:operands.size] do
+          if operands[j]! != w then continue
+          let n := opName ctx o
+          if n == "memref.dealloc" then continue
+          if n == "air.execute_terminator" then
+            let some e := o.getParentOp! ctx | return none
+            todo := todo ++ [.opResult ⟨e, j + 1⟩]
+            continue
+          if n != "air.herd" && n != "air.segment" && n != "air.launch" then return none
+          let some seg := denseInts (findProp (unregProps ctx o) "operandSegmentSizes") | return none
+          if seg.size != 3 then return none
+          let nSizes := seg[1]!.toNat
+          let k := seg[0]!.toNat + nSizes
+          if j < k then return none
+          if n == "air.herd" then
+            let chans (name : String) : List String := (nestedOps ctx o).toList.filterMap fun c =>
+              if opName ctx c != name then none
+              else match findProp (unregProps ctx c) "chan_name" with
+                | some (.flatSymbolRefAttr r) => some r.value
+                | _ => none
+            let gets := chans "air.channel.get"
+            if (chans "air.channel.put").any gets.contains then return none
+            if !herds.contains o then herds := herds ++ [o]
+          else
+            let some b := (o.getRegion! ctx 0).getFirstBlock! ctx | return none
+            let some a := (b.getArguments! ctx)[2 * nSizes + (j - k)]? | return none
+            todo := todo ++ [a]
+    if !todo.isEmpty || herds.isEmpty then return none
+    return some herds
+  modify fun st => { st with scratchOf := st.scratchOf.insert alloc r }
+  return r
+
 mutual
 
 /-- Walk a block's operations (without its terminator) as the host does. -/
@@ -922,6 +1005,7 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
             symmetricBuffer op s!"host alloc{pathStr path}" ty path
           else newBufferI s!"host alloc{pathStr path}" ty dims
         recordRefeed ctx op b s!"memref.alloc{pathStr path}"
+        modify fun st => { st with allocOf := st.allocOf.insert b op }
         env := env.insert (.opResult ⟨op, 0⟩) (.val (.buf b))
       else if name == "memref.get_global" then
         -- Upstream memref.global: one buffer per global, holding its initial value.
@@ -1331,6 +1415,19 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let startEv : Event := { op := op, kind := .scopeStart, operandEvents := deps.toArray,
                            implicitDeps := [], dataDeps := [], body := #[], yields := #[] }
   let start ← pushEvent startEv { path := path }
+  -- D72: the kernel operands each core of a herd gets a copy of: the buffer and its alloc.
+  let mut scratch : Array (Option (Nat × OperationPtr)) := #[]
+  for h in kernel do
+    let st ← get
+    let copied ← match staticBuf st h with
+      | some b =>
+        match st.allocOf[b]? with
+        | some a =>
+          if name == "air.herd" && ((← scratchHerds ctx a).getD []).contains op then pure (some (b, a))
+          else pure none
+        | none => pure none
+      | none => pure none
+    scratch := scratch.push copied
   let outer ← get
   let mut inner : Array Nat := #[start]
   for pt in iterationPoints sizes do
@@ -1345,8 +1442,17 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       env' := env'.insert a (.val (intVal ctx a i))
     for a in (args.toList.drop nSizes).take nSizes, n in sizes do
       env' := env'.insert a (.val (intVal ctx a n))
-    for a in args.toList.drop (2 * nSizes), h in kernel do
-      env' := env'.insert a h
+    for a in args.toList.drop (2 * nSizes), h in kernel, c in scratch.toList do
+      match c with
+      | some (b, alloc) =>
+        let st ← get
+        let copy : Buffer := { name := s!"{st.buffers[b]!.name}, copy of core {pt}",
+                               type := st.buffers[b]!.type }
+        let nb := st.buffers.size
+        set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
+                      scratchCopies := st.scratchCopies.push (nb, alloc) }
+        env' := env'.insert a (.val (.buf nb))
+      | none => env' := env'.insert a h
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray
   modify fun st => { st with blocking := outer.blocking, launchInst := outer.launchInst,
@@ -1642,17 +1748,6 @@ partial def affineParallelLoop (ctx : IRContext OpCode) (op : OperationPtr)
 
 end
 
-/-- The ops nested in an op's regions, in program order. -/
-partial def nestedOps (ctx : IRContext OpCode) (op : OperationPtr) : Array OperationPtr := Id.run do
-  let mut out := #[]
-  for r in [0:op.getNumRegions! ctx] do
-    -- AIR's regions have one block.
-    let some b := (op.getRegion! ctx r).getFirstBlock! ctx | continue
-    for o in blockOps ctx b do
-      out := out.push o
-      out := out ++ nestedOps ctx o
-  return out
-
 /-- D68: the shape a dynamic memref argument is cast to (`memref.cast` to a static type), or copied
 to or from (`memref.copy` with a static memref: upstream, both sides have one shape), directly or
 through the `args` of launch, segment and herd; all of them must agree. -/
@@ -1705,7 +1800,8 @@ def branchOpNames : List String := ["scf.if", "affine.if", "scf.index_switch"]
 of event results decided so far (D59). -/
 def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
     (decisions : Std.HashMap ResultKey Int := {}) (sampleN : Option Nat := none)
-    (zeroLoops : List SymKey := []) : Except String IProgram := do
+    (zeroLoops : List SymKey := []) (keepShared : List OperationPtr := []) (scratch := true) :
+    Except String IProgram := do
   let .func .func := func.getOpType! ctx
     | throw s!"expected a func.func, but got '{opName ctx func}'"
   let block ← singleBlock ctx func "func.func"
@@ -1743,7 +1839,8 @@ def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : Lis
             | none => pure none
           decls := decls.insert name { name, size, broadcast, type, refeed }
   let go : IM (Std.HashMap ValuePtr HVal × Array Nat) := do
-    modify fun st => { st with chanDecls := decls, moduleOps := mops, decisions, sampleN, zeroLoops }
+    modify fun st => { st with chanDecls := decls, moduleOps := mops, decisions, sampleN, zeroLoops,
+                               keepShared, noScratch := !scratch, funcOps := nestedOps ctx func }
     let mut env : Std.HashMap ValuePtr HVal := {}
     let mut argBufs := #[]
     let mut scalars := scalarArgs
@@ -1784,6 +1881,7 @@ def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : Lis
            decides := st.decides, resultKeys := st.resultKeys, offsets := st.offsets,
            offsetReads := st.offsets.foldl (fun m d => m.insert d.event (m.getD d.event [] ++ d.reads)) {},
            sample := { symLoops := st.symLoops, evFrames := st.evFrames, bufFrames := st.bufFrames },
+           scratchCopies := st.scratchCopies,
            branches := (nestedOps ctx func).filterMap fun o =>
              let n := opName ctx o
              if branchOpNames.contains n then some (n, o.getNumRegions! ctx, st.taken.getD o [])
@@ -1944,6 +2042,24 @@ def writtenOperands (ctx : IRContext OpCode) (inner : OperationPtr) : Array Valu
     | some #[nIns, nOuts] => operands.extract nIns.toNat (nIns.toNat + nOuts.toNat)
     | _ => operands
 
+/-- The `outs` of a linalg op that it does not read: those whose block argument its payload does
+not use (upstream `LinalgOp::payloadUsesValueFromOperand`), such as `linalg.fill`'s. -/
+def unreadOutputs (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValuePtr := Id.run do
+  if !(opName ctx inner).startsWith "linalg." || inner.getNumRegions! ctx == 0 then return #[]
+  let some #[nIns, nOuts] := denseInts (findProp (unregProps ctx inner) "operandSegmentSizes")
+    | return #[]
+  let some b := (inner.getRegion! ctx 0).getFirstBlock! ctx | return #[]
+  let args := b.getArguments! ctx
+  if args.size != nIns.toNat + nOuts.toNat then return #[]
+  let used := (blockOps ctx b).flatMap (·.getOperands! ctx)
+  let operands := inner.getOperands! ctx
+  let ins := operands.extract 0 nIns.toNat
+  let mut out := #[]
+  for k in [0:nOuts.toNat] do
+    let o := operands[nIns.toNat + k]!
+    if !used.contains args[nIns.toNat + k]! && !ins.contains o then out := out.push o
+  return out
+
 /-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, and
 otherwise every memref it touches (D22). -/
 def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : ValuePtr → Option Nat) :
@@ -2091,7 +2207,8 @@ def IProgram.finishExecute (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s
         for q in pb, x in src do
           mem := mem.insert (b, q) x
       else
-        let readVals := ins.toList ++ mops.toList.flatMap fun o =>
+        let unread := unreadOutputs ctx inner
+        let readVals := ins.toList ++ (mops.filter (!unread.contains ·)).toList.flatMap fun o =>
           let (b, ps) := bpos[o]!
           ps.toList.map fun q => mem[(b, q)]?.getD .undef
         let h := hashInputs readVals
@@ -2123,7 +2240,8 @@ def IProgram.finishExecute (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s
       let bufs := (memrefOperands ctx inner).filterMap fun m => lookup m >>= bufOfVal
       for b in bufs do
         if freed.contains b then return fail s!"'{iname}' used {ip.buffers[b]!.name} after it was deallocated"
-      let readVals := ins.toList ++ bufs.toList.flatMap fun b =>
+      let unread := (unreadOutputs ctx inner).filterMap fun m => lookup m >>= bufOfVal
+      let readVals := ins.toList ++ (bufs.filter (!unread.contains ·)).toList.flatMap fun b =>
         (List.range ip.buffers[b]!.type.numel).map fun (q : Nat) => mem[(b, (q : Int))]?.getD .undef
       let h := hashInputs readVals
       for b in writtenBuffers ctx inner (fun m => lookup m >>= bufOfVal) do
@@ -2324,13 +2442,15 @@ def IProgram.footprintsR (ctx : IRContext OpCode) (ip : IProgram) :
         else if elementwiseOp iname &&
             (operands.filter (fun o => isMemRefType (o.getType! ctx))).all bpos.contains then
           -- D22b: the elements of its operands, read; those of what it writes, written.
-          for o in operands.filter (fun o => isMemRefType (o.getType! ctx)) do
+          let unread := unreadOutputs ctx inner
+          for o in operands.filter (fun o => isMemRefType (o.getType! ctx) && !unread.contains o) do
             let (b, ps) := bpos[o]!
             acc := acc ++ [⟨b, .read, runsOf ps.toList⟩]
           for o in writtenOperands ctx inner do
             if let some (b, ps) := bpos[o]? then acc := acc ++ [⟨b, .write, runsOf ps.toList⟩]
         else
-          for b in (memrefOperands ctx inner).filterMap bufOf do
+          let unread := unreadOutputs ctx inner
+          for b in ((memrefOperands ctx inner).filter (!unread.contains ·)).filterMap bufOf do
             acc := acc ++ [⟨b, .read, whole b⟩]
           for b in writtenBuffers ctx inner bufOf do
             acc := acc ++ [⟨b, .write, whole b⟩]

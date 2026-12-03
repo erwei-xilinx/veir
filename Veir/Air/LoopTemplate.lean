@@ -329,7 +329,7 @@ partial def sampleWithValues (ctx : IRContext OpCode) (func : OperationPtr) (sca
     (zero : List SymKey) : Except String IProgram :=
   let rec go (decisions : Std.HashMap ResultKey Int) (round : Nat) : Except String IProgram := do
     if round > maxRounds then throw s!"more than {maxRounds} rounds of run-time values"
-    let ip ← instantiate ctx func scalars decisions (some sampleN) zero
+    let ip ← instantiate ctx func scalars decisions (some sampleN) zero (scratch := false)
     if ip.decides.isEmpty && ip.offsets.isEmpty then return ip
     if ip.complete && !(ip.offsets.any (·.values.isNone)) then return ip
     let vals ← if ip.complete then pure ((ip.proposeValues ctx).toOption.getD [])
@@ -356,7 +356,7 @@ def template (ctx : IRContext OpCode) (func : OperationPtr) (scalars : List (Opt
   -- Dependencies only an empty loop gives.
   for (key, _) in ip.sample.symLoops, L in [0:ip.sample.symLoops.size] do
     -- Only its edges are used: values are needed only when control flow depends on them (D59).
-    let ipZ ← if ip.decides.isEmpty then instantiate ctx func scalars {} (some sampleN) [key]
+    let ipZ ← if ip.decides.isEmpty then instantiate ctx func scalars {} (some sampleN) [key] (scratch := false)
       else sampled [key]
     let tripsZ : Nat → Nat := fun L' => if L' == L then 0 else sampleN
     let (sZ, _, _) ← sampleOf ipZ (some (s, evIds, bufIds)) tripsZ

@@ -3,6 +3,7 @@ module
 public import Veir.Air.Channels
 public import Veir.Air.ChanEventReach
 public import Veir.Air.ChanRange
+public import Veir.Air.ChanScratch
 
 namespace Veir.Air
 
@@ -700,6 +701,17 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
       { trace := t, completes := c, raceFree := true, witnesses := [], chunks }
     else cm.verdictElems fp checkRaces
   else cm.verdictElems fp checkRaces
+
+/-- D72: the allocs with a copy per core (`IProgram.scratchCopies`) that the execution `t` does not
+show written before read (`Chan.killsOk`, sound by `Chan.killsBeforeUse_of_killsOk`). -/
+def ChanModel.unkilled (cm : ChanModel) (ip : IProgram) (fp : Chan.RFp) (t : List Chan.Label) :
+    List OperationPtr :=
+  let cp := cm.prog
+  let idx := Chan.buildIndex cp
+  let g := Chan.evGraph cp idx
+  let reach := Chan.labelReach cp idx Chan.localDepth g g.reachRows t.toArray
+  (ip.scratchCopies.toList.filterMap fun (b, a) =>
+    if Chan.killsOk reach fp t b then none else some a).eraseDups
 
 def IProgram.runLabels (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (t : List Chan.Label) : MState :=

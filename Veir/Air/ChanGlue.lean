@@ -703,15 +703,21 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
   else cm.verdictElems fp checkRaces
 
 /-- D72: the allocs with a copy per core (`IProgram.scratchCopies`) that the execution `t` does not
-show written before read (`Chan.killsOk`, sound by `Chan.killsBeforeUse_of_killsOk`). -/
+show written before read (`Chan.killsOk`, sound by `Chan.killsBeforeUse_of_killsOk`), or that a
+herd taking them does not read: a herd that only writes a buffer leaves it to whatever reads it
+next, so it is not scratch. -/
 def ChanModel.unkilled (cm : ChanModel) (ip : IProgram) (fp : Chan.RFp) (t : List Chan.Label) :
     List OperationPtr :=
   let cp := cm.prog
   let idx := Chan.buildIndex cp
   let g := Chan.evGraph cp idx
   let reach := Chan.labelReach cp idx Chan.localDepth g g.reachRows t.toArray
-  (ip.scratchCopies.toList.filterMap fun (b, a) =>
-    if Chan.killsOk reach fp t b then none else some a).eraseDups
+  let reads (b : Nat) : Bool := t.any fun l => (fp l).any fun a => a.buf == b && a.kind == .read
+  let copies := ip.scratchCopies.toList
+  (copies.filterMap fun (b, a, h) =>
+    if Chan.killsOk reach fp t b &&
+        copies.any (fun (b', a', h') => a' == a && h' == h && reads b') then none
+    else some a).eraseDups
 
 def IProgram.runLabels (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (t : List Chan.Label) : MState :=

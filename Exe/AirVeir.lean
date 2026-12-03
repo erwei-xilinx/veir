@@ -283,7 +283,7 @@ def extractRunningOnce (args : Args) (ctx : IRContext OpCode) (func : OperationP
 /-- D72: the allocs whose copies, on some order of the puts (D52), are not shown written before
 they are read. A model that cannot be built, or does not complete, shows none of them. -/
 def unkilledAllocs (ctx : IRContext OpCode) (ip : IProgram) : List OperationPtr := Id.run do
-  let all := (ip.scratchCopies.toList.map (·.2)).eraseDups
+  let all := (ip.scratchCopies.toList.map (·.2.1)).eraseDups
   let .ok ca := ip.analyzeChannels | return all
   let .ok orders := ip.putOrders ca | return all
   let (fps0, _) := ip.footprintsR ctx
@@ -313,7 +313,7 @@ def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) 
         | l, n => l <|> n)
     let bad := unkilledAllocs ctx ip
     if bad.isEmpty then
-      let n := (ip.scratchCopies.toList.map (·.2)).eraseDups.length
+      let n := (ip.scratchCopies.toList.map (·.2.1)).eraseDups.length
       let note := s!"  D72: {n} buffer(s) outside a herd, one copy per core: every copy is written \
         before it is read (proven on this execution, Chan.killsBeforeUse_of_killsOk), so its \
         contents before are never seen (Chan.scratch_irrelevant)\

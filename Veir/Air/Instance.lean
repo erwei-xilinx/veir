@@ -142,8 +142,8 @@ structure IProgram where
   it says which parts of the program the input reached. -/
   branches : Array (String × Nat × List Nat) := #[]
   sample : SampleInfo := {}
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies. -/
-  scratchCopies : Array (Nat × OperationPtr) := #[]
+  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
+  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
 deriving Inhabited
 
 /-- Whether every decision's value was known, so the whole program was instantiated. -/
@@ -220,8 +220,8 @@ structure IState where
   keepShared : List OperationPtr := []
   /-- D72 is not applied: every buffer outside a herd is shared. -/
   noScratch : Bool := false
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies. -/
-  scratchCopies : Array (Nat × OperationPtr) := #[]
+  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
+  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
 
 abbrev IM := StateT IState (Except String)
 
@@ -914,8 +914,9 @@ cores share it (D46). A copy per core needs:
 - its only users outside the herds: `memref.dealloc`s and, through the `air.execute` that
   allocates it and the `args` of launches and segments, herds that take it whole;
 - in each such herd, no channel both put and got, so the cores do not wait for each other.
-That each core writes what it reads before reading it is checked on the model
-(`Chan.KillsBeforeUse`); when that fails, the buffer is kept shared (`IState.keepShared`). -/
+That each such herd reads the buffer, and each core writes what it reads before reading it, is
+checked on the model (`Chan.KillsBeforeUse`); when that fails, the buffer is kept shared
+(`IState.keepShared`). -/
 def scratchHerds (ctx : IRContext OpCode) (alloc : OperationPtr) : IM (Option (List OperationPtr)) := do
   let st ← get
   if let some r := st.scratchOf[alloc]? then return r
@@ -1423,7 +1424,9 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       | some b =>
         match st.allocOf[b]? with
         | some a =>
-          if name == "air.herd" && ((← scratchHerds ctx a).getD []).contains op then pure (some (b, a))
+          -- With one core, the buffer is that core's own already.
+          if name == "air.herd" && sizes.foldl (· * ·) 1 > 1 &&
+              ((← scratchHerds ctx a).getD []).contains op then pure (some (b, a))
           else pure none
         | none => pure none
       | none => pure none
@@ -1450,7 +1453,7 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
                                type := st.buffers[b]!.type }
         let nb := st.buffers.size
         set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
-                      scratchCopies := st.scratchCopies.push (nb, alloc) }
+                      scratchCopies := st.scratchCopies.push (nb, alloc, op) }
         env' := env'.insert a (.val (.buf nb))
       | none => env' := env'.insert a h
     let _ ← walkOps ctx ops.pop env' (path ++ pt)

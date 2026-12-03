@@ -1,7 +1,8 @@
 // Decision D72: an L1 buffer allocated outside a herd is one copy per core when each core writes
 // every element it reads before reading it, the cores do not wait for each other (no channel both
-// put and got in the herd), and nothing but deallocs and such herds use it. Otherwise it is one
-// buffer the cores share (D46). The cases are in Inputs/d72_scratch.air.mlir.src.
+// put and got in the herd), each herd taking it reads it, and nothing but deallocs and such
+// herds use it. Otherwise it is one buffer the cores share (D46). The cases are in
+// Inputs/d72_scratch.air.mlir.src.
 
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d72_scratch.mlir 2>/dev/null | filecheck %s
 // RUN: air-veir run --allow-unregistered-dialect %S/Inputs/d72_scratch.mlir --mem=0:10,11,12,13,14,15,16,17 2>/dev/null | filecheck %s --check-prefix=INTERP
@@ -23,6 +24,10 @@
 
 // CHECK-LABEL: @read_after_herd: 12 event(s), 3 buffer(s), 1 race(s)
 // CHECK-NOT:   D72
+// CHECK:       race: WAW on host alloc
+
+// CHECK-LABEL: @write_only:
+// CHECK-NEXT:  D72: 1 buffer(s) outside a herd shared by its cores
 // CHECK:       race: WAW on host alloc
 
 // INTERP-LABEL: @per_core_tile: {{.*}}%arg1 = [10 : i32, 11 : i32, 12 : i32, 13 : i32, 14 : i32, 15 : i32, 16 : i32, 17 : i32]

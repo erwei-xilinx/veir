@@ -130,4 +130,25 @@ module {
     }
     return
   }
+  // The cores only write %s: whatever reads it next would see what they left, so it is not
+  // scratch, and %s is shared.
+  func.func @write_only(%in: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in) : memref<8xi32> {
+      air.segment @seg args(%sa=%a) : memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s) : memref<4xi32, 2> {
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
 }

@@ -13,8 +13,7 @@
 // IN-NEXT:  race: WAR on %arg0 element {{[0-9]+}} between the read of element {{[0-9]+}} of event 0 (air.dma_memcpy_nd) and finish of event 1 (a synchronous op)
 // IN-LABEL: @sync_herd_body: 5 event(s), 2 buffer(s), 0 race(s)
 // IN-NEXT:  no deadlock
-// IN-LABEL: @fifo_before_loop: 21 event(s), 3 buffer(s), 0 race(s)
-// IN-NEXT:  D72: 1 buffer(s) outside a herd, one copy per core
+// IN-LABEL: @fifo_before_loop: 21 event(s), 2 buffer(s), 0 race(s)
 // IN-NEXT:  no deadlock
 
 // INTERP-LABEL: @use_after_dealloc: fault: {{.*}}a buffer it uses was deallocated
@@ -25,5 +24,4 @@
 // (AIR-014).
 // OUT-LABEL: @dma_then_call: 2 event(s), 2 buffer(s), 0 race(s)
 // OUT-LABEL: @fifo_before_loop:
-// OUT-NEXT:  D72: 1 buffer(s) outside a herd shared by its cores
 // OUT-NEXT:  error: channel order race (D33): two puts on @C[0, 0] (events 0 and 2) with no token path between them

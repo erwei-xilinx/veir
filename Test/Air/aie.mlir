@@ -44,11 +44,23 @@
 // ITER1: 1 distinct outcome(s) of host memory
 // ITER1-NEXT: %arg0 = [0..63], %arg1 = [32..63, 1032..1063]
 
+// T16 through an `iteration` attribute, starting at step 1: the input's runs read its second half,
+// then its first. Inputs/aie_bd_iteration_attr.aie.mlir.src.
+// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_iteration_attr.mlir 2>/dev/null | filecheck %s --check-prefix=ITERATTR
+// ITERATTR: 1 distinct outcome(s) of host memory
+// ITERATTR-NEXT: %arg0 = [0..63], %arg1 = [32..63, 0..31]
+
 // T17: a memtile MM2S BD pads its pattern with zeros. Inputs/aie_bd_padding.aie.mlir.src.
 // RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_padding.mlir 2>/dev/null | filecheck %s --check-prefix=PAD
 // PAD: no deadlock
 // PAD-NEXT: 1 distinct outcome(s) of host memory
 // PAD-NEXT: %arg0 = [0..31], %arg1 = [0..31, 0 x 32]
+
+// T17 refusals: a nonzero pad_value, and padding on a receiving BD (the PAD input, changed).
+// RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_pad_value.mlir 2>/dev/null | filecheck %s --check-prefix=PADVAL
+// PADVAL: refused: aie.dma_start: a nonzero pad_value is not supported
+// RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_pad_receive.mlir 2>/dev/null | filecheck %s --check-prefix=PADRECV
+// PADRECV: refused: tile (0, 1) S2MM 0: padding on a receiving BD is not supported
 
 // Through an L2 memtile: correct.
 // RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_l2.mlir 2>/dev/null | filecheck %s --check-prefix=L2

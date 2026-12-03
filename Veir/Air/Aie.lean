@@ -919,10 +919,10 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
     let t := st.buffers[bd.buf]!.2
     if let some q := bd.positions.find? fun q => q != padPos && (q < 0 || (!t.unranked && q ≥ t.numel)) then
       throw s!"aie.dma_bd: an iteration of a BD moves position {q}, outside its buffer of {t.numel} elements"
-  -- T17: padding is sent, never received (mlir-aie: MM2S on memtiles only).
+  -- T17: only a sending BD pads.
   for c in st.chans, ci in [0:st.chans.size] do
     if !c.mm2s && (c.bds ++ (st.tasks.filter (·.chan == ci)).flatMap (·.bds)).any (·.positions.contains padPos) then
-      throw s!"{c.name}: a receiving BD with padding is not supported (mlir-aie pads on MM2S only)"
+      throw s!"{c.name}: padding on a receiving BD is not supported (T17)"
   return { buffers := sizeBarePointers st.buffers allBds,
            hostArgs := st.hostArgs, locks := st.locks, chans := st.chans,
            routes, pktRoutes, cores := st.cores, tasks := st.tasks, runtime := st.runtime }

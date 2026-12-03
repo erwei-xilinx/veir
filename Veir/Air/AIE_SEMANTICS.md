@@ -21,6 +21,7 @@ and who confirmed it. As in `SEMANTICS.md`, nothing is encoded before it is conf
 | T12 | A core's values live across its lock operations (registers of the core). A lock-free `scf.for` may carry values (iteration arguments); a lock-free `scf.if` on a value the model does not compute (an opaque call's result) may run either region: both are explored | model definition, 2026-11-20 |
 | T13 | A race: in a reachable state, two different agents (DMA channels, cores, the runtime) each have a next step that touches common elements of one buffer, one of them writing; either may happen first. A DMA transfer touches the positions it moves, a core computation its buffers whole (D22). A device without a runtime sequence runs until nothing can move; that is not a deadlock | model definition, 2026-11-20 |
 | T14 | In a BD, an acquire with `acq_en = false` is disabled: the BD neither waits on nor decrements that lock, and its release still happens (mlir-aie writes `acq_en` into the BD's lock-acquire-enable field). A core's `aie.use_lock` with `acq_en = false` is refused | ✅ 2026-11-20 |
+| T15 | A runtime-sequence memref argument of unranked type (`memref<*xT>`, as Triton's frontend emits) is a bare pointer, as D63 has it for AIR: its extent is one past the largest position a BD moves (at least 1). Any BD moving a position outside its buffer (below 0, or at or past a ranked buffer's size) is refused | model definition from D63, 2026-12-02 |
 
 ## T5, the evidence
 

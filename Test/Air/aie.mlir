@@ -22,6 +22,17 @@
 // RACE: %arg1 = [undef x 64]
 // RACE: RACE: in a reachable state (AieCert.Cert.parents_sound), 'tile (0, 2) MM2S 0 -> shim (0, 0) S2MM 0: 64 element(s)' and 'shim (0, 0) MM2S 0 -> tile (0, 2) S2MM 0: 64 element(s)' can each happen next and both touch buf0, one writing
 
+// Runtime-sequence arguments as bare pointers (memref<*xi32>, D63): each reaches one past the last
+// position a BD moves.
+// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_passthrough_bare.mlir 2>/dev/null | filecheck %s --check-prefix=BARE
+// BARE: no deadlock
+// BARE-NEXT: 1 distinct outcome(s) of host memory
+// BARE-NEXT: %arg0 = [0..63], %arg1 = [0..63]
+
+// A BD moving an element past the end of its buffer is refused.
+// RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_oob.mlir 2>/dev/null | filecheck %s --check-prefix=OOB
+// OOB: refused: aie.dma_bd: element 64 moves position 64, outside its buffer of 64 elements
+
 // Through an L2 memtile: correct.
 // RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_l2.mlir 2>/dev/null | filecheck %s --check-prefix=L2
 // L2: no deadlock

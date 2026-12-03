@@ -33,6 +33,23 @@
 // RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_oob.mlir 2>/dev/null | filecheck %s --check-prefix=OOB
 // OOB: refused: aie.dma_bd: element 64 moves position 64, outside its buffer of 64 elements
 
+// T16: a task's BD with four dimensions iterates: run k of the task (repeat_count) moves the inner
+// three, shifted by k times the outermost stride. Inputs/aie_bd_iteration.aie.mlir.src, with the
+// output BD iterating ([2, 1, 1, 32], strides [32, 0, 0, 1]) or not ([1, 1, 1, 32]).
+// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_iteration.mlir 2>/dev/null | filecheck %s --check-prefix=ITER
+// ITER: no deadlock
+// ITER-NEXT: 1 distinct outcome(s) of host memory
+// ITER-NEXT: %arg0 = [0..63], %arg1 = [0..63]
+// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_iteration_one_side.mlir 2>/dev/null | filecheck %s --check-prefix=ITER1
+// ITER1: 1 distinct outcome(s) of host memory
+// ITER1-NEXT: %arg0 = [0..63], %arg1 = [32..63, 1032..1063]
+
+// T17: a memtile MM2S BD pads its pattern with zeros. Inputs/aie_bd_padding.aie.mlir.src.
+// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_padding.mlir 2>/dev/null | filecheck %s --check-prefix=PAD
+// PAD: no deadlock
+// PAD-NEXT: 1 distinct outcome(s) of host memory
+// PAD-NEXT: %arg0 = [0..31], %arg1 = [0..31, 0 x 32]
+
 // Through an L2 memtile: correct.
 // RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_l2.mlir 2>/dev/null | filecheck %s --check-prefix=L2
 // L2: no deadlock

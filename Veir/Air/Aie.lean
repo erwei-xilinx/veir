@@ -47,6 +47,9 @@ structure BD where
   next : Option Nat
   /-- The packet id a sending BD stamps (T6): each run of the BD is one packet. -/
   packet : Option Nat := none
+  /-- T16: the BD's iteration (size, stride, current): run `k` of its task moves `positions`
+  shifted by `((current + k) % size) * stride`. -/
+  iter : Option (Nat × Int × Nat) := none
 deriving Inhabited, Repr
 
 /-- A DMA channel. `mm2s` sends from memory to the stream, otherwise it receives. A tile channel
@@ -115,6 +118,9 @@ structure Task where
   chan : Nat
   bds : Array BD
   repeatCount : Nat
+  /-- T16: the BDs of run `k` are `runs[k % runs.size]`, with their iterations applied; empty when
+  no BD iterates. -/
+  runs : Array (Array BD) := #[]
 deriving Inhabited, Repr
 
 inductive RtOp where
@@ -230,14 +236,39 @@ def lockUse (ctx : IRContext OpCode) (op : OperationPtr) : EM LockUse := do
 def acquireDisabled (ctx : IRContext OpCode) (op : OperationPtr) : Bool :=
   propInt ctx op "acq_en" == some 0
 
+/-- A padded word of a BD's pattern (T17): it reads nothing and sends the channel's pad value. -/
+def padPos : Int := -1
+
+/-- The integers after each `key = ` in an attribute's text, in order. -/
+def fieldInts (txt : String) (key : String) : List Nat :=
+  ((txt.splitOn (key ++ " = ")).drop 1).filterMap fun rest =>
+    (String.ofList (rest.toList.takeWhile Char.isDigit)).toNat?
+
+/-- `#aie.bd_iteration<size = s, stride = t, current = c>`. -/
+def iterationOf (txt : String) : Option (Nat × Int × Nat) := do
+  let size ← (fieldInts txt "size").head?
+  let stride ← (fieldInts txt "stride").head?
+  let current := ((fieldInts txt "current").head?).getD 0
+  some (size, stride, current)
+
+/-- `#aie<bd_pad_layout_array[<const_pad_before = b, const_pad_after = a>, ...]>`. -/
+def padsOf (txt : String) : Option (Array (Nat × Nat)) :=
+  let bs := fieldInts txt "const_pad_before"
+  let as := fieldInts txt "const_pad_after"
+  if bs.length != as.length then none else some (bs.zip as).toArray
+
 /-- The elements an `aie.dma_bd` moves, in order: `offset + Σ iₖ·strideₖ`, sizes and strides
 listed outermost first (`AIEOps.td`, `dma_bd`); without them, `len` contiguous elements. Each must
 lie in the buffer: below `numel`, or anywhere from its start on a bare pointer (`numel = none`,
-D63), whose extent the BDs then set (`sizeBarePointers`). -/
-def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat) :
-    Except String (Array Int) := do
+D63), whose extent the BDs then set (`sizeBarePointers`).
+
+T16: in a runtime-sequence task (`inTask`), a fourth, outermost dimension is the BD's iteration,
+as is an `iteration` attribute; the iteration is returned, not applied. T17: `pad_dimensions` pads
+each dimension with `padPos` words, which send the channel's pad value. -/
+def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat) (inTask : Bool) :
+    Except String (Array Int × Option (Nat × Int × Nat)) := do
   let props := unregProps ctx op
-  for unsupported in ["pad_before", "pad_after", "iteration", "dimensions", "out_of_order_id"] do
+  for unsupported in ["dimensions", "out_of_order_id", "offset_parameter", "length_parameter"] do
     if (findProp props unsupported).isSome then
       throw s!"aie.dma_bd: '{unsupported}' is not supported yet"
   let operands := op.getOperands! ctx
@@ -245,21 +276,55 @@ def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat
   let offset := (propInt ctx op "static_offset").getD 0
   let some len := ((propInt ctx op "static_len").map Int.toNat) <|> numel
     | throw "aie.dma_bd: no len on a bare pointer"
+  let attrIter ← match findProp props "iteration" with
+    | some a => match iterationOf (Attribute.toString a) with
+      | some (n, st, c) => pure (if n ≤ 1 then none else some (n, st, c))
+      | none => throw s!"aie.dma_bd: cannot read the iteration {Attribute.toString a}"
+    | none => pure none
+  let pads ← match findProp props "pad_dimensions" with
+    | some a => match padsOf (Attribute.toString a) with
+      | some ps => pure ps
+      | none => throw s!"aie.dma_bd: cannot read the padding {Attribute.toString a}"
+    | none => pure #[]
   match denseInts (findProp props "static_sizes"), denseInts (findProp props "static_strides") with
   | some sizes, some strides =>
     if sizes.size != strides.size then throw "aie.dma_bd: sizes and strides differ in length"
-    let dims := (sizes.zip strides).toList.map fun (s, st) => ({ offset := 0, size := s.toNat, stride := st } : Dim)
-    let ps := (positions dims).map (· + offset)
-    if ps.length != len then throw s!"aie.dma_bd: the pattern has {ps.length} elements but len is {len}"
-    inBuffer ps.toArray
-  | none, none => inBuffer ((List.range len).toArray.map fun (k : Nat) => offset + k)
+    -- T16: the outermost of four dimensions of a task's BD is its iteration.
+    let (sizes, strides, iter) :=
+      if inTask && attrIter.isNone && sizes.size == 4 then
+        (sizes.extract 1 4, strides.extract 1 4,
+          if sizes[0]! > 1 && strides[0]! != 0 then some (sizes[0]!.toNat, strides[0]!, 0) else none)
+      else (sizes, strides, attrIter)
+    if !pads.isEmpty && pads.size != sizes.size then
+      throw s!"aie.dma_bd: {pads.size} padded dimension(s) for {sizes.size} dimension(s)"
+    let ps := padded (sizes.toList.map Int.toNat) strides.toList
+      (if pads.isEmpty then sizes.toList.map (fun _ => (0, 0)) else pads.toList) |>.map
+      fun q => if q == padPos then q else q + offset
+    if ps.length != len then
+      throw s!"aie.dma_bd: the pattern has {ps.length} elements but len is {len}{if pads.isEmpty then "" else " (with its padding)"}"
+    let ps ← inBuffer ps.toArray
+    return (ps, iter)
+  | none, none =>
+    if !pads.isEmpty then throw "aie.dma_bd: padding without sizes"
+    return (← inBuffer ((List.range len).toArray.map fun (k : Nat) => offset + k), attrIter)
   | _, _ => throw "aie.dma_bd: sizes without strides"
 where
   inBuffer (ps : Array Int) : Except String (Array Int) := do
-    if let some (q, k) := ps.zipIdx.find? fun (q, _) => q < 0 || numel.any (q ≥ ·) then
+    if let some (q, k) := ps.zipIdx.find? fun (q, _) => q != padPos && (q < 0 || numel.any (q ≥ ·)) then
       throw s!"aie.dma_bd: element {k} moves position {q}, outside its buffer{match numel with
         | some n => s!" of {n} elements" | none => ""}"
     return ps
+  /-- The positions of a pattern, each dimension `d` with `before d` pad words, its `size d`
+  elements and `after d` pad words, outermost first; a pad word is `padPos`. -/
+  padded : List Nat → List Int → List (Nat × Nat) → List Int
+    | [], _, _ => [0]
+    | n :: ns, st :: sts, (b, a) :: ps =>
+      let inner := padded ns sts ps
+      let padRun := inner.map fun _ => padPos
+      (List.replicate b padRun).flatten ++
+        ((List.range n).flatMap fun (i : Nat) => inner.map fun q => if q == padPos then q else (i : Int) * st + q) ++
+        (List.replicate a padRun).flatten
+    | _, _, _ => []
 
 /-- The `pkt_id` of an op's `packet = #aie.packet_info<pkt_type = t, pkt_id = i>`. -/
 def packetId (ctx : IRContext OpCode) (op : OperationPtr) : Option Nat :=
@@ -272,8 +337,8 @@ def packetId (ctx : IRContext OpCode) (op : OperationPtr) : Option Nat :=
 
 /-- A BD chain from a block: each block holds acquires, one `aie.dma_bd`, releases, and ends in
 `aie.next_bd` or `aie.end`. Returns the BDs and the index of `start`. -/
-partial def bdChain (ctx : IRContext OpCode) (start : BlockPtr) (bufOfArg : ValuePtr → Option Nat) :
-    EM (Array BD × Nat) := do
+partial def bdChain (ctx : IRContext OpCode) (start : BlockPtr) (bufOfArg : ValuePtr → Option Nat)
+    (inTask : Bool := false) : EM (Array BD × Nat) := do
   let mut index : Std.HashMap BlockPtr Nat := {}
   let mut order : Array BlockPtr := #[]
   let mut work := [start]
@@ -295,7 +360,7 @@ partial def bdChain (ctx : IRContext OpCode) (start : BlockPtr) (bufOfArg : Valu
     let ops := blockOps ctx b
     let mut pre := #[]
     let mut post := #[]
-    let mut bd : Option (Nat × Array Int) := none
+    let mut bd : Option (Nat × Array Int × Option (Nat × Int × Nat)) := none
     let mut pkt : Option Nat := none
     for op in ops.pop do
       match opName ctx op with
@@ -308,19 +373,19 @@ partial def bdChain (ctx : IRContext OpCode) (start : BlockPtr) (bufOfArg : Valu
         let m := (op.getOperands! ctx)[0]!
         let some buf := (← get).bufOf[m]? <|> bufOfArg m | throw "aie.dma_bd: unknown buffer"
         let t := (← get).buffers[buf]!.2
-        let ps ← match bdPositions ctx op (if t.unranked then none else some t.numel) with
-          | .ok ps => pure ps
+        let (ps, iter) ← match bdPositions ctx op (if t.unranked then none else some t.numel) inTask with
+          | .ok r => pure r
           | .error e => throw e
-        bd := some (buf, ps)
+        bd := some (buf, ps, iter)
         pkt := packetId ctx op
       | "arith.constant" => pure ()
       | n => throw s!"BD chain: '{n}' is not supported in a BD block"
-    let some (buf, ps) := bd | throw "BD chain: a block without aie.dma_bd"
+    let some (buf, ps, iter) := bd | throw "BD chain: a block without aie.dma_bd"
     let term := ops.back!
     let next := if opName ctx term == "aie.next_bd" then
         (term.getSuccessors! ctx)[0]? >>= index.get?
       else none
-    bds := bds.push { pre, buf, positions := ps, post, next, packet := pkt }
+    bds := bds.push { pre, buf, positions := ps, post, next, packet := pkt, iter }
   return (bds, index[start]!)
 
 /-- The channels an `aie.mem` / `aie.memtile_dma` / `aie.shim_dma` region starts. -/
@@ -331,6 +396,8 @@ partial def dmaRegion (ctx : IRContext OpCode) (op : OperationPtr) (tile : Int �
       let mm2s := propInt ctx o "channel_dir" == some 1
       let some ch := propInt ctx o "channel" | throw "aie.dma_start: the channel is not an integer"
       let rep := ((propInt ctx o "repeat_count").getD 0).toNat
+      if (propInt ctx o "pad_value").any (· != 0) then
+        throw "aie.dma_start: a nonzero pad_value is not supported (T17: padding sends zeros)"
       let succ := o.getSuccessors! ctx
       let (bds, start) ← bdChain ctx succ[0]! (fun _ => none)
       let id := (← get).chans.size
@@ -654,6 +721,19 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
     code := code.set! at_ (.jmp t)
   return (code, counters)
 
+/-- T16: the BDs of each run of a task, with their iterations applied: as many as the runs, up to
+the least common multiple of the iteration sizes, after which they repeat. Empty when no BD
+iterates. -/
+def iterationRuns (bds : Array BD) (repeatCount : Nat) : Array (Array BD) := Id.run do
+  let sizes := bds.filterMap (·.iter.map (·.1))
+  if sizes.isEmpty then return #[]
+  let period := min (repeatCount + 1) (sizes.foldl Nat.lcm 1)
+  return (List.range period).toArray.map fun k => bds.map fun bd => match bd.iter with
+    | some (n, st, c) =>
+      let shift := (((c + k) % n : Nat) : Int) * st
+      { bd with positions := bd.positions.map fun q => if q == padPos then q else q + shift }
+    | none => bd
+
 /-- D63: a bare pointer (`memref<*xT>`) reaches one past the largest position a BD moves (at
 least 1). -/
 def sizeBarePointers (buffers : Array (String × MemRefType)) (bds : Array BD) :
@@ -661,7 +741,7 @@ def sizeBarePointers (buffers : Array (String × MemRefType)) (bds : Array BD) :
   let mut ext : Array Nat := Array.replicate buffers.size 1
   for bd in bds do
     for q in bd.positions do
-      if q ≥ 0 && q.toNat + 1 > ext[bd.buf]! then ext := ext.set! bd.buf (q.toNat + 1)
+      if q ≥ 0 && q != padPos && q.toNat + 1 > ext[bd.buf]! then ext := ext.set! bd.buf (q.toNat + 1)
   return buffers.mapIdx fun b (n, t) => if t.unranked then (n, { t with shape := [ext[b]!] }) else (n, t)
 
 /-- The runtime sequence: tasks on shim channels, started and awaited in order. -/
@@ -696,7 +776,7 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
       -- A task's body: BDs in one block, or a chain through next_bd.
       let ops := blockOps ctx first
       let (bds, _) ← if ops.any (fun x => opName ctx x == "aie.next_bd") then
-          bdChain ctx first argBuf.get?
+          bdChain ctx first argBuf.get? (inTask := true)
         else do
           -- One block of BDs ending in aie.end: chained in order.
           let mut acc := #[]
@@ -705,11 +785,11 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
               let m := (x.getOperands! ctx)[0]!
               let some buf := argBuf[m]? <|> (← get).bufOf[m]? | throw "task: unknown buffer"
               let t := (← get).buffers[buf]!.2
-              let ps ← match bdPositions ctx x (if t.unranked then none else some t.numel) with
-                | .ok ps => pure ps
+              let (ps, iter) ← match bdPositions ctx x (if t.unranked then none else some t.numel) true with
+                | .ok r => pure r
                 | .error e => throw e
               let bd : BD := { pre := #[], buf, positions := ps, post := #[], next := none,
-                               packet := packetId ctx x }
+                               packet := packetId ctx x, iter }
               acc := acc.push bd
             else if opName ctx x == "aie.end" || opName ctx x == "arith.constant" then pure ()
             else throw s!"task: '{opName ctx x}' is not supported"
@@ -722,7 +802,7 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
         | none => bds
       let id := (← get).tasks.size
       modify fun st => { st with
-        tasks := st.tasks.push { chan, bds, repeatCount := rep },
+        tasks := st.tasks.push { chan, bds, repeatCount := rep, runs := iterationRuns bds rep },
         taskOf := st.taskOf.insert (.opResult ⟨o, 0⟩) id }
     | "aiex.dma_start_task" =>
       let some t := (← get).taskOf[(o.getOperands! ctx)[0]!]? | throw "aiex.dma_start_task: unknown task"
@@ -833,7 +913,17 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
         | throw s!"aie.packet_flow: no S2MM channel {dch} on tile ({dc}, {dr})"
       ds := ds.push d
     pktRoutes := pktRoutes.insert (s, id) ds
-  return { buffers := sizeBarePointers st.buffers (st.chans.flatMap (·.bds) ++ st.tasks.flatMap (·.bds)),
+  let allBds := st.chans.flatMap (·.bds) ++ st.tasks.flatMap (fun t => t.bds ++ t.runs.flatMap id)
+  -- T16: a run's BDs stay inside their buffers.
+  for bd in allBds do
+    let t := st.buffers[bd.buf]!.2
+    if let some q := bd.positions.find? fun q => q != padPos && (q < 0 || (!t.unranked && q ≥ t.numel)) then
+      throw s!"aie.dma_bd: an iteration of a BD moves position {q}, outside its buffer of {t.numel} elements"
+  -- T17: padding is sent, never received (mlir-aie: MM2S on memtiles only).
+  for c in st.chans, ci in [0:st.chans.size] do
+    if !c.mm2s && (c.bds ++ (st.tasks.filter (·.chan == ci)).flatMap (·.bds)).any (·.positions.contains padPos) then
+      throw s!"{c.name}: a receiving BD with padding is not supported (mlir-aie pads on MM2S only)"
+  return { buffers := sizeBarePointers st.buffers allBds,
            hostArgs := st.hostArgs, locks := st.locks, chans := st.chans,
            routes, pktRoutes, cores := st.cores, tasks := st.tasks, runtime := st.runtime }
 
@@ -895,7 +985,10 @@ def Model.init (m : Model) : St := Id.run do
 /-- The BDs a channel is walking: its static chain, or its current task's. -/
 def Model.bdsOf (m : Model) (c : Nat) (cs : ChanSt) : Array BD :=
   match cs.task with
-  | some t => m.tasks[t]!.bds
+  | some t =>
+    let task := m.tasks[t]!
+    if task.runs.isEmpty then task.bds
+    else task.runs[(task.repeatCount - cs.runsLeft) % task.runs.size]!
   | none => m.chans[c]!.bds
 
 /-- A step, for traces. -/
@@ -1089,7 +1182,9 @@ def Model.steps (m : Model) (s : St) : Array (Label × St) := Id.run do
     if !ok || n == 0 then continue
     let mut mem := s.mem
     let mut chans := s.chans
-    let words := (List.range n).map fun (k : Nat) => (s.mem[sbd.buf]!)[(sbd.positions[cs.idx + k]!).toNat]?.getD .undef
+    let words := (List.range n).map fun (k : Nat) =>
+      let q := sbd.positions[cs.idx + k]!
+      if q == padPos then zeroOf m.buffers[sbd.buf]!.2 else (s.mem[sbd.buf]!)[q.toNat]?.getD .undef
     for d in dsts do
       let ds := chans[d]!
       let dbd := (m.bdsOf d ds)[ds.bd.get!]!
@@ -1257,7 +1352,7 @@ def Model.memFoot (m : Model) (s : St) : Label → List (Nat × Bool × Option (
     | none => []
     | some b =>
       let sbd := (m.bdsOf c cs)[b]!
-      (sbd.buf, false, some (sbd.positions.extract cs.idx (cs.idx + n))) ::
+      (sbd.buf, false, some ((sbd.positions.extract cs.idx (cs.idx + n)).filter (· != padPos))) ::
         dsts.toList.filterMap fun d =>
           let ds := s.chans[d]!
           ds.bd.map fun db =>

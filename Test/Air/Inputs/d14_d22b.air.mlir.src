@@ -58,4 +58,29 @@ module {
     air.wait_all [%a, %b]
     return
   }
+
+  // D22d: the first op reads its output only inside a nested region of its payload: it still
+  // reads it, so the race on element 8 is a WAR.
+  func.func @nested_output_read(%c: i1) {
+    %z = arith.constant 0 : i32
+    %m = memref.alloc() : memref<4x8xi32>
+    %a = air.execute {
+      %v = memref.subview %m[0, 0] [2, 8] [1, 1] : memref<4x8xi32> to memref<2x8xi32, strided<[8, 1]>>
+      linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} outs(%v : memref<2x8xi32, strided<[8, 1]>>) {
+      ^bb0(%o: i32):
+        %r = scf.if %c -> (i32) {
+          scf.yield %o : i32
+        } else {
+          scf.yield %z : i32
+        }
+        linalg.yield %r : i32
+      }
+    }
+    %b = air.execute {
+      %v = memref.subview %m[1, 0] [2, 8] [1, 1] : memref<4x8xi32> to memref<2x8xi32, strided<[8, 1], offset: 8>>
+      linalg.fill ins(%z : i32) outs(%v : memref<2x8xi32, strided<[8, 1], offset: 8>>)
+    }
+    air.wait_all [%a, %b]
+    return
+  }
 }

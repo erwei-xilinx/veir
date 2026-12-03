@@ -127,6 +127,40 @@ theorem killsBeforeUse_of_killsOk {reach : Nat → Nat → Bool} {rfp : RFp} {t 
     have := lwritesB_iff.mp (lwritesB_of_R hw)
     rwa [show ((b, x.2) : Loc) = x from by rw [← hxb]] at this
 
+/-! ### Every complete execution -/
+
+/-- **D72 in every complete execution**: when one complete execution shows each buffer of `B`
+killed before use, every complete execution ends the same outside those buffers, whatever they
+hold at the start. Complete executions fire the same labels (as in `deterministic`). -/
+theorem scratch_irrelevant_complete {fp : LFp} {eff : Label → Mem V → Mem V} (hw : WF p)
+    (hfr : LFramed fp eff) {B : Nat → Prop} {t G t' G' : List Label}
+    (h : Run p [] t G) (d : Done p G) (h' : Run p [] t' G') (d' : Done p G')
+    (hk : ∀ b, B b → KillsBeforeUse p fp (· ∈ t) b) {m m' : Mem V}
+    (hm : ∀ x, ¬ B x.1 → m x = m' x) :
+    ∀ x, ¬ B x.1 → runL eff t' m x = runL eff t' m' x := by
+  have i := h.inv Inv.nil
+  have i' := h'.inv Inv.nil
+  have sub : ∀ y, y ∈ t' → y ∈ t := fun y hy => by
+    have hyG' : y ∈ G' := (h'.mem y).mpr (Or.inl hy)
+    have hyG : y ∈ G := fired_of_needed hw i d (needed_of_en i' (i' y hyG'))
+    simpa using (h.mem y).mp hyG
+  exact scratch_irrelevant hfr h' (fun b hb y x hy => hk b hb y x (sub y hy)) hm
+
+/-- **The check as `air-veir` runs it**: on an execution `checkH` shows complete, with orders from
+the event graph (`labelReach`), `killsOk` for each buffer of `B` makes their contents at the start
+irrelevant outside them in every complete execution. -/
+theorem scratch_irrelevant_of_killsOk {rfp : RFp} {eff : Label → Mem V → Mem V}
+    {idx : Array (List Nat)} {t : List Label} {B : Nat → Prop}
+    (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff) (hc : checkH p idx t = some true)
+    (hk : ∀ b, B b → killsOk (labelReach p idx localDepth (evGraph p idx) (evGraph p idx).reachRows
+      t.toArray) rfp t b = true)
+    {t' G' : List Label} (h' : Run p [] t' G') (d' : Done p G') {m m' : Mem V}
+    (hm : ∀ x, ¬ B x.1 → m x = m' x) :
+    ∀ x, ¬ B x.1 → runL eff t' m x = runL eff t' m' x := by
+  obtain ⟨G, r, d⟩ := checkH_true hc
+  exact scratch_irrelevant_complete (wf_of_wfB hw) hfr r d h' d'
+    (fun b hb => killsBeforeUse_of_killsOk (fun _ _ hr => labelReach_sound rfl rfl hr) (hk b hb)) hm
+
 end Chan
 
 end

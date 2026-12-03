@@ -318,8 +318,8 @@ def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) 
     if bad.isEmpty then
       let n := (ip.scratchCopies.toList.map (·.2.1)).eraseDups.length
       let note := s!"  D72: {n} buffer(s) outside a herd, one copy per core: every copy is written \
-        before it is read (proven on this execution, Chan.killsBeforeUse_of_killsOk), so its \
-        contents before are never seen (Chan.scratch_irrelevant)\
+        before it is read, so what it holds before is never seen, in every complete execution \
+        (proven, Chan.scratch_irrelevant_of_killsOk)\
         {if keep.isEmpty then "" else s!"; {keep.length} other(s) shared by the cores: a copy per core is not shown to be written before it is read"}"
       return (ip, some (match line with | some l => l ++ "\n" ++ note | none => note))
     keep := keep ++ bad
@@ -909,11 +909,11 @@ def cmdAie (args : Args) (file : String) : IO Bool := do
         let tr := c.traceTo m i
         IO.println s!"  DEADLOCK: the runtime sequence cannot finish; a run reaching it ({tr.size} step(s)):"
         for l in tr.toList.drop (tr.size - min tr.size 12) do IO.println s!"    {l}"
-      | none => IO.println "  no deadlock"
+      | none => IO.println (if closed then "  no deadlock" else "  no deadlock in the states explored")
       if let some i := faults.head? then
         ok := false
         IO.println s!"  FAULT: {c.states[i]!.fault.getD ""} (after {(c.traceTo m i).size} step(s))"
-      IO.println s!"  {outcomes.size} distinct outcome(s) of host memory"
+      IO.println s!"  {outcomes.size} distinct outcome(s) of host memory{if closed then "" else " in the states explored"}"
       for o in (if args.allOutcomes then outcomes.toList else outcomes.toList.take 4) do
         let parts := (m.hostArgs.toList.zip o.toList).map fun (b, vs) =>
           s!"{m.buffers[b]!.1} = [{runs vs.toList}]"
@@ -947,6 +947,8 @@ def cmdAie (args : Args) (file : String) : IO Bool := do
         IO.println (if closed then "  no race: no reachable state has two agents' next steps touching one buffer, one writing"
           else "  no race in the states explored")
       if outcomes.size > 1 then ok := false
+      -- Verdicts on part of the states are not a clean bill.
+      if !closed then ok := false
   return ok
 
 def main (argv : List String) : IO UInt32 := do

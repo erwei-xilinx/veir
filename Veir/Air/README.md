@@ -313,6 +313,7 @@ None uses `Lean.ofReduceBool` or an axiom of this development.
 | `Chan.outcome_uniqueH` | the end-to-end statement of the fast checks | `WF`, `LFramed` |
 | `Chan.scratch_irrelevant`, `Chan.Run.scratch_irrelevant` (`ChanScratch.lean`) | a buffer whose every read comes after a write of that element (`KillsBeforeUse`) can start with any contents: nothing outside it changes, in any execution (D72) | `LFramed` |
 | `Chan.killsBeforeUse_of_killsOk` | the check of `KillsBeforeUse` on one execution, with orders from a sound `reach`, is sound | — |
+| `Chan.scratch_irrelevant_complete`, `Chan.scratch_irrelevant_of_killsOk` | killed before use in one complete execution means in every complete execution; end to end from what `air-veir` checks (`checkH`, `killsOk` with `labelReach`) | `WF`, `LFramed` |
 | `ArgSplit.reps_cover` | for every value in an argument's range, one of the values tried compares with every constant (`<`, `=`) as it does | — |
 | `ArgSplit.eval_invariant`, `eval_invariant'` | then `arith.cmpi`'s signed and equality predicates (`IntPred.eval`) give the same result on both, the argument on either side | — |
 | `ArgSplit.combos_cover` | with several arguments, every tuple of values has its classes among the tuples tried | — |

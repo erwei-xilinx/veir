@@ -703,7 +703,7 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
   else cm.verdictElems fp checkRaces
 
 /-- D72: the allocs with a copy per core (`IProgram.scratchCopies`) that the execution `t` does not
-show written before read (`Chan.killsOk`, sound by `Chan.killsBeforeUse_of_killsOk`), or that a
+show written before read (`Chan.killsOk`; `Chan.scratch_irrelevant_of_killsOk`), or that a
 herd taking them does not read: a herd that only writes a buffer leaves it to whatever reads it
 next, so it is not scratch. -/
 def ChanModel.unkilled (cm : ChanModel) (ip : IProgram) (fp : Chan.RFp) (t : List Chan.Label) :
@@ -714,7 +714,9 @@ def ChanModel.unkilled (cm : ChanModel) (ip : IProgram) (fp : Chan.RFp) (t : Lis
   let reach := Chan.labelReach cp idx Chan.localDepth g g.reachRows t.toArray
   let reads (b : Nat) : Bool := t.any fun l => (fp l).any fun a => a.buf == b && a.kind == .read
   let copies := ip.scratchCopies.toList
-  (copies.filterMap fun (b, a, h) =>
+  -- `Chan.scratch_irrelevant_of_killsOk` needs `t` checked complete on the element model.
+  if !(Chan.wfB cp && Chan.checkH cp idx t == some true) then (copies.map (·.2.1)).eraseDups
+  else (copies.filterMap fun (b, a, h) =>
     if Chan.killsOk reach fp t b &&
         copies.any (fun (b', a', h') => a' == a && h' == h && reads b') then none
     else some a).eraseDups

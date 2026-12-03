@@ -51,6 +51,11 @@
 // ITERATTR: 1 distinct outcome(s) of host memory
 // ITERATTR-NEXT: %arg0 = [0..63], %arg1 = [32..63, 0..31]
 
+// An iteration on a BD of a static chain (aie.mem) is refused, not ignored.
+// Inputs/aie_bd_iteration_static.aie.mlir.src.
+// RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_iteration_static.mlir 2>/dev/null | filecheck %s --check-prefix=ITERSTATIC
+// ITERSTATIC: refused: aie.dma_bd: an iteration on a BD outside a runtime-sequence task is not supported
+
 // T18: a memtile MM2S BD pads its pattern with zeros. Inputs/aie_bd_padding.aie.mlir.src.
 // RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_bd_padding.mlir 2>/dev/null | filecheck %s --check-prefix=PAD
 // PAD: no deadlock
@@ -121,11 +126,14 @@
 // ACQEN-CORE: @seg: refused: core: 'aie.use_lock' with acq_en = false (T14: only in a BD)
 // shared_l1_single_herd: the memtile's S2MM releases its four consumers' locks in BDs whose acquire
 // is disabled. Read as enabled acquires, every run deadlocks.
-// RUN: air-veir aie --allow-unregistered-dialect %S/Inputs/aie_shared_l1_acq_en.mlir 2>/dev/null | filecheck %s --check-prefix=ACQEN-SL1
+// Explored with partial-order reduction only: the verdicts hold for the states explored, and the
+// run is not clean.
+// RUN: not air-veir aie --allow-unregistered-dialect %S/Inputs/aie_shared_l1_acq_en.mlir 2>/dev/null | filecheck %s --check-prefix=ACQEN-SL1
 // ACQEN-SL1: @seg: 14 DMA channel(s), 4 core(s), 26 lock(s), 2 task(s)
-// ACQEN-SL1: no deadlock
-// ACQEN-SL1-NEXT: 1 distinct outcome(s) of host memory
-// ACQEN-SL1: no race
+// ACQEN-SL1-NEXT: completeness rests on partial-order reduction, which is not proven
+// ACQEN-SL1-NEXT: no deadlock in the states explored
+// ACQEN-SL1-NEXT: 1 distinct outcome(s) of host memory in the states explored
+// ACQEN-SL1: no race in the states explored
 
 // A shim task's dma_bd carries its packet (T6). Two shim channels send packets to one in-order
 // S2MM ring, which takes them in either order (T8, T9): 3 outcomes, not 1.

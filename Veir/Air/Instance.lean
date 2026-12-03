@@ -2054,7 +2054,7 @@ def unreadOutputs (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValueP
   let some b := (inner.getRegion! ctx 0).getFirstBlock! ctx | return #[]
   let args := b.getArguments! ctx
   if args.size != nIns.toNat + nOuts.toNat then return #[]
-  let used := (blockOps ctx b).flatMap (·.getOperands! ctx)
+  let used := ((blockOps ctx b).flatMap fun o => #[o] ++ nestedOps ctx o).flatMap (·.getOperands! ctx)
   let operands := inner.getOperands! ctx
   let ins := operands.extract 0 nIns.toNat
   let mut out := #[]

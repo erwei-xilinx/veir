@@ -8,7 +8,7 @@
 // RUN: air-veir run --allow-unregistered-dialect %S/Inputs/d72_scratch.mlir --mem=0:10,11,12,13,14,15,16,17 2>/dev/null | filecheck %s --check-prefix=INTERP
 
 // CHECK-LABEL: @per_core_tile: 13 event(s), 5 buffer(s), 0 race(s)
-// CHECK-NEXT:  D72: 1 buffer(s) outside a herd, one copy per core: every copy is written before it is read (proven on this execution, Chan.killsBeforeUse_of_killsOk)
+// CHECK-NEXT:  D72: 1 buffer(s) outside a herd, one copy per core: every copy is written before it is read, so what it holds before is never seen, in every complete execution (proven, Chan.scratch_irrelevant_of_killsOk)
 // CHECK-NEXT:  no deadlock
 
 // CHECK-LABEL: @read_before_write: 13 event(s), 3 buffer(s), 2 race(s)

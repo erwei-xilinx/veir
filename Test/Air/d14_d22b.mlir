@@ -10,3 +10,5 @@
 // CHECK: @fills_disjoint: 3 event(s), 1 buffer(s), 0 race(s)
 // CHECK: @fills_overlap: 3 event(s), 1 buffer(s), 1 race(s)
 // CHECK: race: WAW on host alloc element 8
+// CHECK-LABEL: @nested_output_read
+// CHECK: race: WAR on host alloc element 8

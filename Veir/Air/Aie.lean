@@ -426,6 +426,8 @@ partial def bdChain (ctx : IRContext OpCode) (start : BlockPtr) (bufOfArg : Valu
       | "arith.constant" => pure ()
       | n => throw s!"BD chain: '{n}' is not supported in a BD block"
     let some (buf, ps, iter) := bd | throw "BD chain: a block without aie.dma_bd"
+    if !inTask && iter.isSome then
+      throw "aie.dma_bd: an iteration on a BD outside a runtime-sequence task is not supported"
     let term := ops.back!
     let next := if opName ctx term == "aie.next_bd" then
         (term.getSuccessors! ctx)[0]? >>= index.get?

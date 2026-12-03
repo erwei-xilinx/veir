@@ -277,17 +277,21 @@ def ChanModel.dstAt (cm : ChanModel) (k i : Nat) : Option (Nat × Int) :=
 def ChanModel.dstShiftAt (cm : ChanModel) (k i : Nat) : Option Nat :=
   (cm.dstShift[k]? >>= (·[i]?)).join
 
-/-- Element `k`'s write at slot `i`: one location; or, when an issue shifts it at run time (D54),
-any location of the buffer (D23) and the offset the issue wrote. -/
+/-- Element `k`'s write at slot `i`: one location; or, when its position is computed when running
+(D23, D54), any location of the buffer and the values it is computed from. A location it may
+write but need not is also read: where it does not write, the location keeps what it held, which
+the effect then depends on (`Chan.LFramed`). -/
 def ChanModel.dstAccess (cm : ChanModel) (ip : IProgram) (k i : Nat) : List Access :=
   let dyn := (cm.dstDyn[k]? >>= (·[i]?)).getD []
   let dynReads : List Access := dyn.filterMap fun (h, _) => match h with
     | .result e _ => some ⟨ip.resultBuf, .read, [Int.ofNat e]⟩
     | _ => none
-  let whole (b : Nat) : Access := ⟨b, .write, (List.range ip.buffers[b]!.type.numel).map Int.ofNat⟩
+  let whole (b : Nat) : List Access :=
+    let ps := (List.range ip.buffers[b]!.type.numel).map Int.ofNat
+    [⟨b, .write, ps⟩, ⟨b, .read, ps⟩]
   match cm.dstAt k i, cm.dstShiftAt k i with
-  | some (b, _), some iss => [whole b, ⟨ip.resultBuf, .read, [Int.ofNat iss]⟩] ++ dynReads
-  | some (b, q), none => if dyn.isEmpty then [⟨b, .write, [q]⟩] else whole b :: dynReads
+  | some (b, _), some iss => whole b ++ [⟨ip.resultBuf, .read, [Int.ofNat iss]⟩] ++ dynReads
+  | some (b, q), none => if dyn.isEmpty then [⟨b, .write, [q]⟩] else whole b ++ dynReads
   | none, _ => []
 
 /-- D23: the shift an element's run-time offsets give, from the values computed so far. -/
@@ -337,10 +341,11 @@ def ChanModel.dstAccessR (cm : ChanModel) (ip : IProgram) (k i : Nat) : List RAc
   let dynReads : List RAcc := dyn.filterMap fun (h, _) => match h with
     | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
     | _ => none
-  let whole (b : Nat) : RAcc := ⟨b, .write, [(0, (ip.buffers[b]!.type.numel : Int))]⟩
+  let whole (b : Nat) : List RAcc :=
+    [⟨b, .write, [(0, (ip.buffers[b]!.type.numel : Int))]⟩, ⟨b, .read, [(0, (ip.buffers[b]!.type.numel : Int))]⟩]
   match cm.dstAt k i, cm.dstShiftAt k i with
-  | some (b, _), some iss => [whole b, ⟨ip.resultBuf, .read, [(Int.ofNat iss, Int.ofNat iss + 1)]⟩] ++ dynReads
-  | some (b, q), none => if dyn.isEmpty then [⟨b, .write, [(q, q + 1)]⟩] else whole b :: dynReads
+  | some (b, _), some iss => whole b ++ [⟨ip.resultBuf, .read, [(Int.ofNat iss, Int.ofNat iss + 1)]⟩] ++ dynReads
+  | some (b, q), none => if dyn.isEmpty then [⟨b, .write, [(q, q + 1)]⟩] else whole b ++ dynReads
   | none, _ => []
 
 /-- What each label reads and writes, as ranges (`labelFp`'s positions, `Chan.toLFp`). -/

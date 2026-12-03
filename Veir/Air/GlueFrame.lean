@@ -25,8 +25,8 @@ extraction's own code (`IProgram.fireLabel`), label by label, for the footprints
 /-- Two states agree at a location, as the footprints name the state: a slot of an element in
 flight (`slotBuf`), an event's results and an issue's offset (`resultBuf`, by event), or memory. -/
 def LState.AgreeAt (ip : IProgram) (s s' : LState) (x : Loc) : Prop :=
-  if x.1 = ip.slotBuf then s.slots[x.2.toNat]? = s'.slots[x.2.toNat]?
-  else if x.1 = ip.resultBuf then
+  if x.1 = ip.slotBuf then 0 ≤ x.2 → s.slots[x.2.toNat]? = s'.slots[x.2.toNat]?
+  else if x.1 = ip.resultBuf then 0 ≤ x.2 →
     (∀ i : Nat, s.m.results[(x.2.toNat, i)]? = s'.m.results[(x.2.toNat, i)]?) ∧
       s.shifts[x.2.toNat]? = s'.shifts[x.2.toNat]?
   else s.m.mem[x]? = s'.m.mem[x]?
@@ -231,13 +231,15 @@ theorem dstPos_congr (ip : IProgram) (cm : ChanModel) (s s' : LState) (k i : Nat
     have hacc : cm.dstAccessR ip k i =
         (match cm.dstShiftAt k i with
           | some iss => [⟨b, .write, [(0, (ip.buffers[b]!.type.numel : Int))]⟩,
-              ⟨ip.resultBuf, .read, [(Int.ofNat iss, Int.ofNat iss + 1)]⟩] ++
+              ⟨b, .read, [(0, (ip.buffers[b]!.type.numel : Int))]⟩] ++
+              [⟨ip.resultBuf, .read, [(Int.ofNat iss, Int.ofNat iss + 1)]⟩] ++
               dyn.filterMap fun (h, _) => match h with
                 | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
                 | _ => none
           | none =>
             if dyn.isEmpty then [⟨b, .write, [(q₀, q₀ + 1)]⟩]
-            else ⟨b, .write, [(0, (ip.buffers[b]!.type.numel : Int))]⟩ ::
+            else [⟨b, .write, [(0, (ip.buffers[b]!.type.numel : Int))]⟩,
+              ⟨b, .read, [(0, (ip.buffers[b]!.type.numel : Int))]⟩] ++
               dyn.filterMap fun (h, _) => match h with
                 | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
                 | _ => none) := by
@@ -260,7 +262,7 @@ theorem dstPos_congr (ip : IProgram) (cm : ChanModel) (s s' : LState) (k i : Nat
       rw [hacc]
       cases cm.dstShiftAt k i with
       | some iss => simp only [List.mem_append]; exact Or.inr hm
-      | none => simp only [hne, Bool.false_eq_true, ↓reduceIte, List.mem_cons]; exact Or.inr hm
+      | none => simp only [hne, Bool.false_eq_true, ↓reduceIte, List.mem_append]; exact Or.inr hm
     rw [dynValue_congr (fun p hp e j he => (resAgree e (dynIn p hp e j he)).1 j)]
     cases dynValue s'.m dyn with
     | none => rfl
@@ -375,6 +377,345 @@ theorem xfer_reads {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0 : Ar
     refine ha _ (lreadsBR_of_mem (a := a) ?_ hk hb hx)
     simp only [IProgram.labelRFp, List.mem_cons, List.mem_flatMap, List.mem_range]
     exact Or.inr ⟨i, hi, ha'⟩
+
+/-! ### Each label, framed -/
+
+/-- `Chan.LFramed` for one label, on the states the extraction runs: what it changes is what its
+footprint writes, and, from states agreeing where its footprint reads (with the same buffers
+deallocated), it ends in states agreeing where its footprint writes, with the same fault and the
+same buffers deallocated. -/
+structure LabelFramed (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
+    (r0 : Array (List RAcc)) (l : Chan.Label) : Prop where
+  outside : ∀ s : LState, s.m.fault = none → (ip.fireLabel ctx ca cm s l).m.fault = none →
+    ∀ x, Chan.lwritesBR (ip.labelRFp ca cm r0) l x = false →
+      LState.AgreeAt ip s (ip.fireLabel ctx ca cm s l) x
+  inputs : ∀ s s' : LState, s.m.fault = none → s'.m.fault = none → s.m.freed = s'.m.freed →
+    (∀ x, Chan.lreadsBR (ip.labelRFp ca cm r0) l x = true → LState.AgreeAt ip s s' x) →
+    (ip.fireLabel ctx ca cm s l).m.fault = (ip.fireLabel ctx ca cm s' l).m.fault ∧
+    (ip.fireLabel ctx ca cm s l).m.freed = (ip.fireLabel ctx ca cm s' l).m.freed ∧
+    ((ip.fireLabel ctx ca cm s l).m.fault = none →
+      ∀ x, Chan.lwritesBR (ip.labelRFp ca cm r0) l x = true →
+        LState.AgreeAt ip (ip.fireLabel ctx ca cm s l) (ip.fireLabel ctx ca cm s' l) x)
+
+theorem LState.agreeAt_refl (ip : IProgram) (s : LState) (x : Loc) : LState.AgreeAt ip s s x := by
+  unfold LState.AgreeAt; split
+  · exact fun _ => rfl
+  · split
+    · exact fun _ => ⟨fun _ => rfl, rfl⟩
+    · rfl
+
+/-- A label that changes nothing is framed by any footprint that writes nothing. -/
+theorem labelFramed_of_id {ctx : IRContext OpCode} {ip : IProgram} {ca : ChanAnalysis}
+    {cm : ChanModel} {r0 : Array (List RAcc)} {l : Chan.Label}
+    (hid : ∀ s, ip.fireLabel ctx ca cm s l = s)
+    (hw : ∀ x, Chan.lwritesBR (ip.labelRFp ca cm r0) l x = false) :
+    LabelFramed ctx ip ca cm r0 l where
+  outside s _ _ x _ := by rw [hid]; exact LState.agreeAt_refl ip s x
+  inputs s s' hf hf' hfr _ := by
+    rw [hid, hid]
+    exact ⟨by rw [hf, hf'], hfr, fun _ x hx => by simp [hw x] at hx⟩
+
+theorem fireLabel_start (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (s : LState) (v : Nat) : ip.fireLabel ctx ca cm s (.start v) = s := by
+  simp only [IProgram.fireLabel]; split <;> rfl
+
+theorem fireLabel_push (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (s : LState) (k : Nat) : ip.fireLabel ctx ca cm s (.push k) = s := by
+  simp only [IProgram.fireLabel]; split <;> rfl
+
+/-- **The start of an event** changes nothing, and its footprint writes nothing. -/
+theorem labelFramed_start (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) : LabelFramed ctx ip ca cm r0 (.start v) :=
+  labelFramed_of_id (fireLabel_start ctx ip ca cm · v) fun x => by
+    simp [Chan.lwritesBR, IProgram.labelRFp]
+
+/-- **An element entering a stream's buffer** changes nothing, and its footprint is empty. -/
+theorem labelFramed_push (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat) : LabelFramed ctx ip ca cm r0 (.push k) :=
+  labelFramed_of_id (fireLabel_push ctx ip ca cm · k) fun x => by
+    simp [Chan.lwritesBR, IProgram.labelRFp]
+
+theorem lwritesBR_iff {rfp : Chan.RFp} {l : Chan.Label} {x : Loc} :
+    Chan.lwritesBR rfp l x = true ↔
+      ∃ a ∈ rfp l, a.kind = .write ∧ a.buf = x.1 ∧ Chan.inRanges a.ranges x.2 = true := by
+  simp only [Chan.lwritesBR, List.any_eq_true, Bool.and_eq_true, beq_iff_eq]
+  constructor
+  · rintro ⟨a, ha, ⟨hk, hb⟩, hx⟩; exact ⟨a, ha, hk, hb, hx⟩
+  · rintro ⟨a, ha, hk, hb, hx⟩; exact ⟨a, ha, ⟨hk, hb⟩, hx⟩
+
+/-- The run-time offsets' reads are reads. -/
+theorem kind_of_mem_dynReads {ip : IProgram} {dyn : List (HVal × Int)} {a : RAcc}
+    (h : a ∈ dyn.filterMap fun (h, _) => match h with
+      | .result e _ => some (⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩ : RAcc)
+      | _ => none) : a.kind = .read := by
+  rw [List.mem_filterMap] at h
+  obtain ⟨⟨hv, _⟩, _, he⟩ := h
+  cases hv <;> simp at he
+  subst he; rfl
+
+/-- The footprint of the read of element `k`: a write of its slot, then reads. -/
+theorem read_fp_shape (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
+    (r0 : Array (List RAcc)) (k : Nat) :
+    ∃ R : List RAcc, ip.labelRFp ca cm r0 (.read k) =
+      ⟨ip.slotBuf, .write, [(Int.ofNat k, Int.ofNat k + 1)]⟩ :: R ∧ ∀ a ∈ R, a.kind = .read := by
+  simp only [IProgram.labelRFp]
+  cases (cm.srcLoc[k]?).join with
+  | none => exact ⟨[], rfl, by simp⟩
+  | some bq =>
+    obtain ⟨b, q⟩ := bq
+    cases (cm.srcShift[k]?).join with
+    | some i =>
+      refine ⟨_, rfl, fun a ha => ?_⟩
+      simp only [List.append_eq, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ha
+      rcases ha with (rfl | rfl) | ha
+      · rfl
+      · rfl
+      · exact kind_of_mem_dynReads ha
+    | none =>
+      simp only
+      split
+      · exact ⟨_, rfl, by simp⟩
+      · refine ⟨_, rfl, fun a ha => ?_⟩
+        simp only [List.append_eq, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ha
+        rcases ha with rfl | ha
+        · rfl
+        · exact kind_of_mem_dynReads ha
+
+/-- The read of element `k` writes only its slot. -/
+theorem read_writes {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0 : Array (List RAcc)}
+    {k : Nat} {x : Loc} (h : Chan.lwritesBR (ip.labelRFp ca cm r0) (.read k) x = true) :
+    x = (ip.slotBuf, (k : Int)) := by
+  obtain ⟨a, ha, hk, hb, hx⟩ := lwritesBR_iff.mp h
+  obtain ⟨R, hR, hread⟩ := read_fp_shape ip ca cm r0 k
+  rw [hR, List.mem_cons] at ha
+  rcases ha with rfl | ha
+  · obtain ⟨x1, x2⟩ := x
+    simp only at hb hx
+    simp [Chan.inRanges] at hx
+    simp only [Prod.mk.injEq]
+    exact ⟨hb.symm, by omega⟩
+  · exact absurd (hread a ha) (by simp [hk])
+
+theorem read_writes_slot (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
+    (r0 : Array (List RAcc)) (k : Nat) :
+    Chan.lwritesBR (ip.labelRFp ca cm r0) (.read k) (ip.slotBuf, (k : Int)) = true := by
+  obtain ⟨R, hR, _⟩ := read_fp_shape ip ca cm r0 k
+  rw [lwritesBR_iff, hR]
+  exact ⟨_, List.mem_cons_self .., rfl, rfl, by simp [Chan.inRanges]; omega⟩
+
+/-- **The read of a stream element is framed by its footprint** (`LabelFramed`). -/
+theorem labelFramed_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat)
+    (hbuf : ∀ b q, (cm.srcLoc[k]?).join = some (b, q) → b < ip.buffers.size) :
+    LabelFramed ctx ip ca cm r0 (.read k) where
+  outside s hf hfire x hx := by
+    rw [fireLabel_read ctx ip ca cm s k hf] at hfire ⊢
+    cases hr : ip.readElem cm s k with
+    | error e => simp [hr] at hfire
+    | ok v =>
+      simp only
+      have hne : x ≠ (ip.slotBuf, (k : Int)) := by
+        rintro rfl; simp [read_writes_slot] at hx
+      obtain ⟨x1, x2⟩ := x
+      unfold LState.AgreeAt
+      split
+      · next h1 =>
+        intro h0
+        simp only at h1 h0 ⊢
+        rw [Std.HashMap.getElem?_insert]
+        have : (k == x2.toNat) = false := by
+          simp only [beq_eq_false_iff_ne, ne_eq]
+          intro hk; apply hne; simp only [Prod.mk.injEq]; exact ⟨h1, by omega⟩
+        simp [this]
+      · split
+        · exact fun _ => ⟨fun _ => rfl, rfl⟩
+        · rfl
+  inputs s s' hf hf' hfr ha := by
+    rw [fireLabel_read ctx ip ca cm s k hf, fireLabel_read ctx ip ca cm s' k hf',
+      readElem_congr ip ca cm r0 s s' k hfr hbuf ha]
+    cases ip.readElem cm s' k with
+    | error e => exact ⟨rfl, hfr, fun h => by simp at h⟩
+    | ok v =>
+      refine ⟨by simp [hf, hf'], hfr, fun _ x hx => ?_⟩
+      rw [read_writes hx]
+      unfold LState.AgreeAt
+      simp
+
+/-- A place the write of element `k` at slot `i` is said to write is the one it writes, or one
+it is said to read as well (a place it may write). -/
+theorem dst_write_cases {ip : IProgram} {cm : ChanModel} {s : LState} {k i b : Nat} {q : Int}
+    {x : Loc} (hpos : ip.dstPos cm s k i = .ok (some (b, q))) (hx : DstDoes ip cm k i .write x) :
+    x = (b, q) ∨ DstDoes ip cm k i .read x := by
+  obtain ⟨a, ha, hk, hb, hr⟩ := hx
+  unfold IProgram.dstPos at hpos
+  cases hat : cm.dstAt k i with
+  | none => simp [hat] at hpos
+  | some bq =>
+    obtain ⟨b₀, q₀⟩ := bq
+    simp only [hat] at hpos
+    obtain ⟨dyn, hdyn⟩ : ∃ d, (cm.dstDyn[k]? >>= (·[i]?)).getD [] = d := ⟨_, rfl⟩
+    rw [hdyn] at hpos
+    unfold ChanModel.dstAccessR at ha
+    simp only [hat, hdyn] at ha
+    cases hs : cm.dstShiftAt k i with
+    | some iss =>
+      simp only [hs, List.append_eq, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ha
+      rcases ha with ((rfl | rfl) | rfl) | ha
+      · refine Or.inr ⟨⟨b₀, .read, [(0, (ip.buffers[b₀]!.type.numel : Int))]⟩, ?_, rfl, hb, hr⟩
+        unfold ChanModel.dstAccessR
+        simp only [hat, hdyn, hs]; simp
+      · simp at hk
+      · simp at hk
+      · exact absurd (kind_of_mem_dynReads ha) (by simp [hk])
+    | none =>
+      simp only [hs] at ha
+      split at ha
+      · next hd =>
+        simp only [List.mem_singleton] at ha
+        subst ha
+        have h0 : dyn = [] := List.isEmpty_iff.mp hd
+        subst h0
+        have hv : dynValue s.m [] = some (0 : Int) := rfl
+        simp only [hv, hs, Option.map_none, Option.getD_none] at hpos
+        split at hpos
+        · simp at hpos
+        · split at hpos
+          · simp at hpos
+          · simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at hpos
+            obtain ⟨rfl, rfl⟩ := hpos
+            left
+            obtain ⟨x1, x2⟩ := x
+            simp only at hb hr
+            simp [Chan.inRanges] at hr
+            simp only [Prod.mk.injEq]; exact ⟨hb.symm, by omega⟩
+      · next hd =>
+        simp only [List.append_eq, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ha
+        rcases ha with (rfl | rfl) | ha
+        · refine Or.inr ⟨⟨b₀, .read, [(0, (ip.buffers[b₀]!.type.numel : Int))]⟩, ?_, rfl, hb, hr⟩
+          unfold ChanModel.dstAccessR
+          simp only [hat, hdyn, hs, hd, Bool.false_eq_true, ↓reduceIte]; simp
+        · simp at hk
+        · exact absurd (kind_of_mem_dynReads ha) (by simp [hk])
+
+/-- Inserting into memory at `bq` leaves agreement elsewhere as it was. -/
+theorem agreeAt_memInsert {ip : IProgram} {s s' : LState} {bq x : Loc} {v v' : Val} (hx : x ≠ bq) :
+    LState.AgreeAt ip { s with m := { s.m with mem := s.m.mem.insert bq v } }
+        { s' with m := { s'.m with mem := s'.m.mem.insert bq v' } } x ↔ LState.AgreeAt ip s s' x := by
+  have hne : (bq == x) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm hx
+  unfold LState.AgreeAt
+  split
+  · exact Iff.rfl
+  · split
+    · exact Iff.rfl
+    · simp only [Std.HashMap.getElem?_insert, hne, Bool.false_eq_true, ↓reduceIte]
+
+theorem labelRFp_pull (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
+    (r0 : Array (List RAcc)) (k i : Nat) :
+    ip.labelRFp ca cm r0 (.pull k i) =
+      ⟨ip.slotBuf, .read, [(Int.ofNat k, Int.ofNat k + 1)]⟩ :: cm.dstAccessR ip k i := rfl
+
+/-- What the write of element `k` at slot `i` writes, by its footprint, is what `dstAccessR`
+writes. -/
+theorem pull_writes_iff {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0 : Array (List RAcc)}
+    {k i : Nat} {x : Loc} :
+    Chan.lwritesBR (ip.labelRFp ca cm r0) (.pull k i) x = true ↔ DstDoes ip cm k i .write x := by
+  rw [lwritesBR_iff, labelRFp_pull]
+  constructor
+  · rintro ⟨a, ha, hk, hb, hx⟩
+    rw [List.mem_cons] at ha
+    rcases ha with rfl | ha
+    · simp at hk
+    · exact ⟨a, ha, hk, hb, hx⟩
+  · rintro ⟨a, ha, hk, hb, hx⟩
+    exact ⟨a, List.mem_cons_of_mem _ ha, hk, hb, hx⟩
+
+/-- Where `dstPos` places nothing, `dstAccessR` declares nothing. -/
+theorem dstAccessR_of_none {ip : IProgram} {cm : ChanModel} {s : LState} {k i : Nat}
+    (h : ip.dstPos cm s k i = .ok none) : cm.dstAccessR ip k i = [] := by
+  unfold IProgram.dstPos at h
+  unfold ChanModel.dstAccessR
+  cases hat : cm.dstAt k i with
+  | none => rfl
+  | some bq =>
+    obtain ⟨b, q⟩ := bq
+    simp only [hat] at h
+    split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h <;> simp at h
+
+/-- The buffer `dstPos` places an element in is the one `dstAt` names. -/
+theorem dstPos_buf {ip : IProgram} {cm : ChanModel} {s : LState} {k i b : Nat} {q : Int}
+    (h : ip.dstPos cm s k i = .ok (some (b, q))) : ∃ q₀, cm.dstAt k i = some (b, q₀) := by
+  unfold IProgram.dstPos at h
+  cases hat : cm.dstAt k i with
+  | none => simp [hat] at h
+  | some bq =>
+    obtain ⟨b₀, q₀⟩ := bq
+    simp only [hat] at h
+    split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h
+        · simp at h
+        · simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+          exact ⟨q₀, by rw [h.1]⟩
+
+/-- **The write of a stream element at one slot is framed by its footprint** (`LabelFramed`). -/
+theorem labelFramed_pull (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
+    (cm : ChanModel) (r0 : Array (List RAcc)) (k i : Nat)
+    (hbuf : ∀ b q, cm.dstAt k i = some (b, q) → b < ip.buffers.size) :
+    LabelFramed ctx ip ca cm r0 (.pull k i) where
+  outside s hf hfire x hx := by
+    rw [fireLabel_pull ctx ip ca cm s k i hf] at hfire ⊢
+    cases hp : ip.dstPos cm s k i with
+    | error e => simp [hp] at hfire
+    | ok o =>
+      cases o with
+      | none => exact LState.agreeAt_refl ip s x
+      | some bq =>
+        simp only
+        obtain ⟨b, q⟩ := bq
+        have hw := (pull_writes_iff (ca := ca) (r0 := r0)).mpr (dstPos_written ip cm s k i b q hp)
+        have hne : x ≠ (b, q) := by rintro rfl; simp [hw] at hx
+        have hne' : ((b, q) == x) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm hne
+        unfold LState.AgreeAt
+        split
+        · intro _; rfl
+        · split
+          · intro _; exact ⟨fun _ => rfl, rfl⟩
+          · simp [Std.HashMap.getElem?_insert, hne']
+  inputs s s' hf hf' hfr ha := by
+    obtain ⟨hslot, hdst⟩ := pull_reads ha
+    rw [fireLabel_pull ctx ip ca cm s k i hf, fireLabel_pull ctx ip ca cm s' k i hf',
+      dstPos_congr ip cm s s' k i hfr hdst, hslot]
+    cases hp : ip.dstPos cm s' k i with
+    | error e => exact ⟨rfl, hfr, fun h => by simp at h⟩
+    | ok o =>
+      cases o with
+      | none =>
+        refine ⟨by simp [hf, hf'], hfr, fun _ x hx => ?_⟩
+        obtain ⟨a, ha', _⟩ := pull_writes_iff.mp hx
+        rw [dstAccessR_of_none hp] at ha'
+        simp at ha'
+      | some bq =>
+        refine ⟨by simp [hf, hf'], hfr, fun _ x hx => ?_⟩
+        obtain ⟨b, q⟩ := bq
+        simp only
+        by_cases hxe : x = (b, q)
+        · subst hxe
+          obtain ⟨q₀, hat⟩ := dstPos_buf hp
+          have hb := hbuf b q₀ hat
+          have h1 : b ≠ ip.slotBuf := by simp [IProgram.slotBuf]; omega
+          have h2 : b ≠ ip.resultBuf := by simp [IProgram.resultBuf]; omega
+          unfold LState.AgreeAt
+          simp [h1, h2]
+        · rw [agreeAt_memInsert hxe]
+          rcases dst_write_cases hp (pull_writes_iff.mp hx) with h | h
+          · exact absurd h hxe
+          · exact hdst x h
 
 end
 

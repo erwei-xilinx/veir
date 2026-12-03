@@ -313,6 +313,7 @@ None uses `Lean.ofReduceBool` or an axiom of this development.
 | `Chan.outcome_uniqueH` | the end-to-end statement of the fast checks | `WF`, `LFramed` |
 | `Chan.scratch_irrelevant`, `Chan.Run.scratch_irrelevant` (`ChanScratch.lean`) | a buffer whose every read comes after a write of that element (`KillsBeforeUse`) can start with any contents: nothing outside it changes, in any execution (D72) | `LFramed` |
 | `Chan.killsBeforeUse_of_killsOk` | the check of `KillsBeforeUse` on one execution, with orders from a sound `reach`, is sound | — |
+| `fireLabel_read`, `readElem_congr` (`GlueFrame.lean`) | the extraction's effect of a stream element's read writes only its slot, and what it writes depends only on what `labelRFp` says it reads (`LFramed` for that label, on the code that runs) | — |
 | `cov_runsOf_iff`, `elems_runsOf` (`GlueFacts.lean`) | the ranges a footprint is built with cover exactly the positions given | — |
 | `inDim_iff`, `subviewFrom_bounds` (`Pattern.lean`) | the per-dimension check on a subview's first and last index covers every index; a subview inside its dimensions stays inside its row-major source | — |
 | `Chan.scratch_irrelevant_complete`, `Chan.scratch_irrelevant_of_killsOk` | killed before use in one complete execution means in every complete execution; end to end from what `air-veir` checks (`checkH`, `killsOk` with `labelReach`) | `WF`, `LFramed` |

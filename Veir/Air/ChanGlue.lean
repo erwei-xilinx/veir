@@ -394,6 +394,27 @@ memory then updates it in place instead of copying it (it is no longer shared wi
 @[inline] def LState.takeSlots (s : LState) : Std.HashMap Nat Val × LState :=
   (s.slots, { s with slots := {} })
 
+/-- What the read of element `k` puts in its slot, or why it faults. A position computed when
+running must lie in its buffer's extent, which for a bare pointer (D63, D70) is what the accesses
+known before running reach: the footprint of such a read is that extent. -/
+def IProgram.readElem (ip : IProgram) (cm : ChanModel) (s : LState) (k : Nat) :
+    Except String Val :=
+  let what := s!"the read of element {k}"
+  let b := cm.srcBuf[k]!
+  if s.m.freed.contains b then .error s!"{what}: a buffer it uses was deallocated" else
+  match (cm.srcLoc[k]?).join with
+  | none => .ok (zeroOf ip.buffers[b]!.type)
+  | some (b', q) =>
+    match dynValue s.m ((cm.srcDyn[k]?).getD []) with
+    | none => .error s!"{what}: an offset computed by an event is not known yet"
+    | some dshift =>
+      let p := q + dshift + match (cm.srcShift[k]?).join with
+        | some i => s.shifts.getD i 0
+        | none => 0
+      if p < 0 || p ≥ (ip.buffers[b']!.type.numel : Int) then
+        .error s!"{what}: position {p} is outside {ip.buffers[b']!.name}"
+      else .ok (s.m.mem[(b', p)]?.getD .undef)
+
 /-- One label on concrete memory (`Chan.MemSpec.eff` on this program). -/
 def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (l : Chan.Label) : LState := Id.run do
@@ -425,23 +446,11 @@ def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
       return s.putMem mem
     | none => return { s with m := ip.finish ctx v s.m }
   | .read k =>
-    let b := cm.srcBuf[k]!
-    if s.m.freed.contains b then return freed s s!"the read of element {k}"
-    let some dshift := dynValue s.m ((cm.srcDyn[k]?).getD [])
-      | return { s with m := { s.m with fault := some s!"the read of element {k}: an offset computed by an event is not known yet" } }
-    let shift := dshift + match (cm.srcShift[k]?).join with
-      | some i => s.shifts.getD i 0
-      | none => 0
-    match (cm.srcLoc[k]?).join with
-    | some (b', q) =>
-      if !ip.buffers[b']!.type.inBounds (q + shift) then
-        return { s with m := { s.m with fault := some s!"the read of element {k}: position {q + shift} is outside {ip.buffers[b']!.name}" } }
-      let v := s.m.mem[(b', q + shift)]?.getD .undef
+    match ip.readElem cm s k with
+    | .ok v =>
       let (slots, s) := s.takeSlots
       return { s with slots := slots.insert k v }
-    | none =>
-      let (slots, s) := s.takeSlots
-      return { s with slots := slots.insert k (zeroOf ip.buffers[b]!.type) }
+    | .error e => return { s with m := { s.m with fault := some e } }
   | .pull k i =>
     let some (b, q₀) := cm.dstAt k i | return s
     let some dshift := dynValue s.m ((cm.dstDyn[k]? >>= (·[i]?)).getD [])

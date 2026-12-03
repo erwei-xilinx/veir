@@ -415,6 +415,23 @@ def IProgram.readElem (ip : IProgram) (cm : ChanModel) (s : LState) (k : Nat) :
         .error s!"{what}: position {p} is outside {ip.buffers[b']!.name}"
       else .ok (s.m.mem[(b', p)]?.getD .undef)
 
+/-- Where element `k` is written at slot `i` (`none`: nowhere), or why it faults. As for reads
+(`readElem`), a position computed when running must lie in its buffer's extent. -/
+def IProgram.dstPos (ip : IProgram) (cm : ChanModel) (s : LState) (k i : Nat) :
+    Except String (Option (Nat × Int)) :=
+  let what := s!"element {k}'s write"
+  match cm.dstAt k i with
+  | none => .ok none
+  | some (b, q₀) =>
+    match dynValue s.m ((cm.dstDyn[k]? >>= (·[i]?)).getD []) with
+    | none => .error s!"{what}: an offset computed by an event is not known yet"
+    | some dshift =>
+      let q := q₀ + dshift + ((cm.dstShiftAt k i).map (s.shifts.getD · 0)).getD 0
+      if s.m.freed.contains b then .error s!"{what}: a buffer it uses was deallocated"
+      else if q < 0 || q ≥ (ip.buffers[b]!.type.numel : Int) then
+        .error s!"{what}: position {q} is outside {ip.buffers[b]!.name}"
+      else .ok (some (b, q))
+
 /-- One label on concrete memory (`Chan.MemSpec.eff` on this program). -/
 def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (l : Chan.Label) : LState := Id.run do
@@ -452,36 +469,21 @@ def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
       return { s with slots := slots.insert k v }
     | .error e => return { s with m := { s.m with fault := some e } }
   | .pull k i =>
-    let some (b, q₀) := cm.dstAt k i | return s
-    let some dshift := dynValue s.m ((cm.dstDyn[k]? >>= (·[i]?)).getD [])
-      | return { s with m := { s.m with fault := some s!"element {k}'s write: an offset computed by an event is not known yet" } }
-    let q := q₀ + dshift + ((cm.dstShiftAt k i).map (s.shifts.getD · 0)).getD 0
-    if s.m.freed.contains b then return freed s s!"element {k}'s write"
-    if !ip.buffers[b]!.type.inBounds q then
-      return { s with m := { s.m with fault := some s!"element {k}'s write: position {q} is outside {ip.buffers[b]!.name}" } }
-    let v := s.slots[k]?.getD .undef
-    let (mem, s) := s.takeMem
-    return s.putMem (mem.insert (b, q) v)
+    match ip.dstPos cm s k i with
+    | .ok none => return s
+    | .ok (some (b, q)) =>
+      let v := s.slots[k]?.getD .undef
+      let (mem, s) := s.takeMem
+      return s.putMem (mem.insert (b, q) v)
+    | .error e => return { s with m := { s.m with fault := some e } }
   | .xfer k =>
     let n := (cm.dstLoc[k]?.map (·.length)).getD 0
-    let v := s.slots[k]?.getD .undef
-    let shifts := s.shifts
-    -- What the offsets read, without the memory (so that the memory is not shared).
-    let m0 : MState := { s.m with mem := {} }
-    let (mem₀, s) := s.takeMem
-    let mut mem := mem₀
-    for i in [0:n] do
-      let some (b, q₀) := cm.dstAt k i | continue
-      let some dshift := dynValue m0 ((cm.dstDyn[k]? >>= (·[i]?)).getD [])
-        | let s := s.putMem mem
-          return { s with m := { s.m with fault := some s!"element {k}'s write: an offset computed by an event is not known yet" } }
-      let q := q₀ + dshift + ((cm.dstShiftAt k i).map (shifts.getD · 0)).getD 0
-      if m0.freed.contains b then return freed s s!"element {k}'s write"
-      if !ip.buffers[b]!.type.inBounds q then
-        let s := s.putMem mem
-        return { s with m := { s.m with fault := some s!"element {k}'s write: position {q} is outside {ip.buffers[b]!.name}" } }
-      mem := mem.insert (b, q) v
-    return s.putMem mem
+    match (List.range n).mapM (ip.dstPos cm s k) with
+    | .ok ps =>
+      let v := s.slots[k]?.getD .undef
+      let (mem, s) := s.takeMem
+      return s.putMem ((ps.filterMap id).foldl (fun m bq => m.insert bq v) mem)
+    | .error e => return { s with m := { s.m with fault := some e } }
 
 /-! ### Do the effects stay within the footprints?
 

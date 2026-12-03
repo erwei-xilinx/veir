@@ -9,6 +9,9 @@ import Veir.Air.Running
 import Veir.Air.LoopTemplate
 import Veir.Air.LoopDeadGen
 import Veir.Air.ArgSplit
+-- Proofs no command uses: imported so that every build checks them.
+import Veir.Air.GlueFacts
+import Veir.Air.Schedule
 
 /-! # `air-veir`: AIR async programs in VeIR
 

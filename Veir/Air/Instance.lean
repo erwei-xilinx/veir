@@ -545,28 +545,24 @@ def viewPositions (ctx : IRContext OpCode) (op : OperationPtr) (src : Nat × Arr
     return (b, ps.toArray)
   if name != "memref.subview" && name != "memref.reinterpret_cast" then none
   let (offs, sizes, strides) ← viewPattern ctx op intOf
-  let idxs := multiIndices sizes
   let (b, P) := src
-  let dot (xs ys : List Int) : Int := (xs.zip ys).foldl (fun a (x, y) => a + x * y) 0
   if name == "memref.reinterpret_cast" then
-    -- Addresses the buffer: only over a whole buffer in its own order.
+    -- Addresses the buffer: only over a whole buffer in its own order. Its elements are a
+    -- pattern from the offset (D14).
     if P != (List.range P.size).toArray.map Int.ofNat then none
+    if sizes.length != strides.length then none
     let off ← offs.head?
-    let ps : List Int := idxs.map fun i => off + dot i strides
+    let ps := positionsFrom off ((sizes.zip strides).map fun (n, st) => ⟨0, n.toNat, st⟩)
     if ps.any (fun q => q < 0 || (!bare && q ≥ (P.size : Int))) then none
     return (b, ps.toArray)
-  -- subview: source index off + i * stride, row-major in the source's shape (which must be the
-  -- shape of the positions known, else nothing is claimed).
-  if srcShape.foldl (· * ·) 1 != P.size then none
-  let shape : List Int := srcShape.map Int.ofNat
-  let rs : List Int := (List.range shape.length).map fun d => ((shape.drop (d + 1)).foldl (· * ·) 1)
-  let ps ← idxs.mapM fun i => do
-    let srcIdx : List Int := (i.zip (offs.zip strides)).map fun (x, (o, st)) => o + x * st
-    -- Each index within its dimension, not wrapping into the next row.
-    if srcIdx.length != shape.length || (srcIdx.zip shape).any (fun (x, n) => x < 0 || x ≥ n) then none
-    let lin := dot srcIdx rs
-    if lin < 0 then none
-    P[lin.toNat]?
+  -- subview: upstream's positions (`subviewFrom`) over the source's row-major shape, which must
+  -- be the shape of the positions known, else nothing is claimed. Every index stays in its
+  -- dimension (`inDims`), so every position is one of the source's (`subviewFrom_bounds`).
+  if srcShape.prod != P.size || sizes.any (· < 0) then none
+  if [offs.length, sizes.length, strides.length] != List.replicate 3 srcShape.length then none
+  let ds := subviewDims offs (sizes.map Int.toNat) strides srcShape
+  if !inDims ds srcShape then none
+  let ps ← (subviewFrom 0 ds).mapM fun q => P[q.toNat]?
   return (b, ps.toArray)
 
 /-- What a body (an `air.execute`'s, or the single op of a synchronous op, D45) captures:

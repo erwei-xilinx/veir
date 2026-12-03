@@ -307,8 +307,11 @@ def IProgram.labelFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   | .start v => (ip.offsetReads.getD v []).map fun (e, _) => ⟨ip.resultBuf, .read, [Int.ofNat e]⟩
   | .finish v =>
     -- Results are memory too: written when the event finishes, read by the events using them.
+    -- An event need not write all of its results (a DMA, an issue writes none): what it leaves
+    -- keeps what it held, so the finish also reads its own (`Chan.LFramed`).
     let results : List Access :=
-      ⟨ip.resultBuf, .write, [Int.ofNat v]⟩ :: (ip.resultReads v).map fun u => ⟨ip.resultBuf, .read, [Int.ofNat u]⟩
+      ⟨ip.resultBuf, .write, [Int.ofNat v]⟩ :: ⟨ip.resultBuf, .read, [Int.ofNat v]⟩ ::
+        (ip.resultReads v).map fun u => ⟨ip.resultBuf, .read, [Int.ofNat u]⟩
     results ++
     if cm.dmaEvents.contains v then [] else
     match ca.endpoints[v]? with
@@ -355,6 +358,7 @@ def IProgram.labelRFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   | .finish v =>
     let results : List RAcc :=
       ⟨ip.resultBuf, .write, [(Int.ofNat v, Int.ofNat v + 1)]⟩ ::
+        ⟨ip.resultBuf, .read, [(Int.ofNat v, Int.ofNat v + 1)]⟩ ::
         (ip.resultReads v).map fun u => ⟨ip.resultBuf, .read, [(Int.ofNat u, Int.ofNat u + 1)]⟩
     results ++
     if cm.dmaEvents.contains v then [] else
@@ -461,11 +465,9 @@ def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
       if ep.isPut then return s
       if s.m.freed.contains ep.buf then return freed s s!"event {v}"
       let zero := zeroOf ip.buffers[ep.buf]!.type
-      let (mem₀, s) := s.takeMem
-      let mut mem := mem₀
-      for (q, isPad) in ep.dst do
-        if isPad then mem := mem.insert (ep.buf, q) zero
-      return s.putMem mem
+      let (mem, s) := s.takeMem
+      return s.putMem (((ep.dst.filter (·.2)).map fun (q, _) => (ep.buf, q)).foldl
+        (fun m bq => m.insert bq zero) mem)
     | none => return { s with m := ip.finish ctx v s.m }
   | .read k =>
     match ip.readElem cm s k with

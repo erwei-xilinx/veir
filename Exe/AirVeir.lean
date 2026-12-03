@@ -54,6 +54,9 @@ Commands:
                        of locks, DMA transfers, cores and the runtime sequence.
                        Prints a deadlock with a run reaching it, and the distinct
                        outcomes of host memory; exit 1 if either is wrong
+  aie-cores <file>     C6: each core of every aie.device as the model's program (T16:
+                       calls to funcs with a body inlined), to compare two versions
+                       of a device core by core
   outcome <file>       C6: one complete run's host memory per function, printed as
                        `aie` prints it (for a race-free program, its only outcome)
 
@@ -833,6 +836,26 @@ def cmdOutcome (args : Args) (file : String) : IO Unit := do
     | some b => IO.println s!"@{name}: {b}"
     | none => IO.println s!"@{name}: {" | ".intercalate outs}"
 
+/-- C6: each core of every `aie.device` as the model's program. -/
+def cmdAieCores (args : Args) (file : String) : IO Unit := do
+  let (ctx, top) ← load args file
+  let some mb := (top.getRegion! ctx.raw 0).getFirstBlock! ctx.raw | return
+  for d in blockOps ctx.raw mb do
+    if opName ctx.raw d != "aie.device" then continue
+    let name := match findProp (unregProps ctx.raw d) "sym_name" with
+      | some (.stringAttr s) => String.fromUTF8! s.value
+      | _ => "?"
+    match Aie.coreListing ctx.raw d with
+    | .error e => IO.println s!"@{name}: refused: {e}"
+    | .ok cores =>
+      IO.println s!"@{name}: {cores.size} core(s)"
+      for (c, r) in cores do
+        match r with
+        | .error e => IO.println s!"  {c}: refused: {e}"
+        | .ok code =>
+          IO.println s!"  {c}:"
+          for i in code, k in [0:code.size] do IO.println s!"    {k}: {i}"
+
 /-- C6: explore every `aie.device` (AIE_SEMANTICS.md, `Veir.Air.Aie`). -/
 def cmdAie (args : Args) (file : String) : IO Bool := do
   let (ctx, top) ← load args file
@@ -895,6 +918,22 @@ def cmdAie (args : Args) (file : String) : IO Bool := do
         let parts := (m.hostArgs.toList.zip o.toList).map fun (b, vs) =>
           s!"{m.buffers[b]!.1} = [{runs vs.toList}]"
         IO.println s!"    {", ".intercalate parts}"
+      -- Every buffer's final contents, as digests: to compare two versions of a design, also
+      -- inside the device (T16). Information only.
+      let mut digests : Array UInt64 := #[]
+      let mut contents : Array (Array (Array Val)) := #[]
+      for i in finals do
+        let st := c.states[i]!
+        if st.fault.isNone && st.rtPc ≥ m.runtime.size then
+          let d := st.mem.foldl (fun h a => a.foldl (fun h v => mixHash h (hash (showVal v))) (mixHash h 13)) 17
+          if !digests.contains d then
+            digests := digests.push d
+            contents := contents.push st.mem
+      IO.println s!"  {digests.size} distinct final content(s) of all buffers: {(digests.qsort (· < ·)).toList.take 8}"
+      if args.allOutcomes then
+        for mem in contents do
+          let parts := (List.range mem.size).map fun b => s!"{m.buffers[b]!.1} = [{runs mem[b]!.toList}]"
+          IO.println s!"    {", ".intercalate parts}"
       -- Races: in a reachable state, two agents' next steps touch one buffer, one writing.
       match (List.range c.states.size).findSome? fun i => (m.raceAt c.states[i]!).map (i, ·) with
       | some (i, (l1, l2, b)) =>
@@ -930,6 +969,7 @@ def main (argv : List String) : IO UInt32 := do
       | "check", [a, b] => return if ← cmdCheck args a b then 0 else 1
       | "aie", [f] => return if ← cmdAie args f then 0 else 1
       | "outcome", [f] => cmdOutcome args f; return 0
+      | "aie-cores", [f] => cmdAieCores args f; return 0
       | _, _ =>
         IO.eprintln s!"error: bad command line\n\n{usage}"
         return 2

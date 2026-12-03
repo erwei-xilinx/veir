@@ -47,7 +47,7 @@ structure BD where
   next : Option Nat
   /-- The packet id a sending BD stamps (T6): each run of the BD is one packet. -/
   packet : Option Nat := none
-  /-- T16: the BD's iteration (size, stride, current): run `k` of its task moves `positions`
+  /-- T17: the BD's iteration (size, stride, current): run `k` of its task moves `positions`
   shifted by `((current + k) % size) * stride`. -/
   iter : Option (Nat × Int × Nat) := none
 deriving Inhabited, Repr
@@ -118,7 +118,7 @@ structure Task where
   chan : Nat
   bds : Array BD
   repeatCount : Nat
-  /-- T16: the BDs of run `k` are `runs[k % runs.size]`, with their iterations applied; empty when
+  /-- T17: the BDs of run `k` are `runs[k % runs.size]`, with their iterations applied; empty when
   no BD iterates. -/
   runs : Array (Array BD) := #[]
 deriving Inhabited, Repr
@@ -195,6 +195,15 @@ structure EState where
   /-- Pointer provenance in the core being compiled: the buffers a value (`!llvm.*`: a pointer,
   an aggregate holding one, a stack slot one was stored to) may point into. -/
   ptrBufs : Std.HashMap ValuePtr (Array Nat) := {}
+  /-- The device's funcs with a body, by name: a core's call to one runs its body (T16). -/
+  funcs : Std.HashMap String OperationPtr := {}
+  /-- A callee's arguments bound to a call's operands that are no register (T16). -/
+  argSubst : Std.HashMap ValuePtr Arg := {}
+  inlineDepth : Nat := 0
+  /-- Listing cores only (`coreListing`), not running them: a loop around lock operations with
+  bounds not known, and an `scf.if` around them, are laid out with their bounds or condition as a
+  marker. -/
+  listing : Bool := false
 
 abbrev EM := StateT EState (Except String)
 
@@ -218,6 +227,42 @@ def constOf (ctx : IRContext OpCode) (v : ValuePtr) : Option Int :=
     else none
   | _ => none
 
+/-- A symbol an op names in property `name` (`sym_name`, `callee`), registered or not. -/
+def symProp (ctx : IRContext OpCode) (o : OperationPtr) (name : String) : Option String :=
+  let strip (x : String) : String := if x.startsWith "@" then (x.drop 1).toString else x
+  match o.getOpType! ctx, name with
+  | .func .func, "sym_name" => some (String.fromUTF8! (o.getProperties! ctx (OpCode.func .func)).sym_name.value)
+  | .func .call, "callee" => some (strip (o.getProperties! ctx (OpCode.func .call)).callee.value)
+  | _, _ =>
+    match findProp (unregProps ctx o) name with
+    | some (.stringAttr a) => some (String.fromUTF8! a.value)
+    | some (.flatSymbolRefAttr a) => some (strip a.value)
+    | _ => none
+
+/-- What an op computes, independent of where it is in the IR: its name, properties, attributes
+and result types. Opaque values are named by it, so that the same op on the same inputs gives the
+same value in two versions of a design, and in each core that runs it (T16). -/
+def stableOpId (ctx : IRContext OpCode) (o : OperationPtr) : Nat :=
+  -- A memref type without its memory space: a cast between spaces names the same buffer (T16).
+  let dropSpace (t : String) : String :=
+    if !t.startsWith "memref<" || !t.endsWith ">" then t else
+    let inner := ((t.drop 7).dropEnd 1).toString
+    let parts := inner.splitOn ", "
+    match parts.getLast? with
+    | some last =>
+      let n := (last.splitOn " : ").head!
+      if parts.length > 1 && !n.isEmpty && n.all Char.isDigit then
+        s!"memref<{", ".intercalate parts.dropLast}>"
+      else t
+    | none => t
+  let ty := o.getOpType! ctx
+  let props := (Properties.toAttrDict ty (o.getProperties! ctx ty)).toArray.map
+    fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let attrs := (o.getAttributes! ctx).entries.map fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let tys := (List.range (o.getNumResults! ctx)).map fun i =>
+    dropSpace (typeString ((ValuePtr.opResult ⟨o, i⟩).getType! ctx))
+  (hash s!"{opName ctx o}|{(props.qsort (· < ·)).toList}|{attrs.toList}|{tys}").toNat
+
 /-- `aie.use_lock`: action 1 is `Release`, 2 is `AcquireGreaterEqual` (`AIEAttrs.td`);
 `Acquire` (0) is not used on AIE2P (T1). -/
 def lockUse (ctx : IRContext OpCode) (op : OperationPtr) : EM LockUse := do
@@ -236,7 +281,7 @@ def lockUse (ctx : IRContext OpCode) (op : OperationPtr) : EM LockUse := do
 def acquireDisabled (ctx : IRContext OpCode) (op : OperationPtr) : Bool :=
   propInt ctx op "acq_en" == some 0
 
-/-- A padded word of a BD's pattern (T17): it reads nothing and sends the channel's pad value. -/
+/-- A padded word of a BD's pattern (T18): it reads nothing and sends the channel's pad value. -/
 def padPos : Int := -1
 
 /-- The integers after each `key = ` in an attribute's text, in order. -/
@@ -262,8 +307,8 @@ listed outermost first (`AIEOps.td`, `dma_bd`); without them, `len` contiguous e
 lie in the buffer: below `numel`, or anywhere from its start on a bare pointer (`numel = none`,
 D63), whose extent the BDs then set (`sizeBarePointers`).
 
-T16: in a runtime-sequence task (`inTask`), a fourth, outermost dimension is the BD's iteration,
-as is an `iteration` attribute; the iteration is returned, not applied. T17: `pad_dimensions` pads
+T17: in a runtime-sequence task (`inTask`), a fourth, outermost dimension is the BD's iteration,
+as is an `iteration` attribute; the iteration is returned, not applied. T18: `pad_dimensions` pads
 each dimension with `padPos` words, which send the channel's pad value. -/
 def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat) (inTask : Bool) :
     Except String (Array Int × Option (Nat × Int × Nat)) := do
@@ -289,7 +334,7 @@ def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat
   match denseInts (findProp props "static_sizes"), denseInts (findProp props "static_strides") with
   | some sizes, some strides =>
     if sizes.size != strides.size then throw "aie.dma_bd: sizes and strides differ in length"
-    -- T16: the outermost of four dimensions of a task's BD is its iteration.
+    -- T17: the outermost of four dimensions of a task's BD is its iteration.
     let (sizes, strides, iter) :=
       if inTask && attrIter.isNone && sizes.size == 4 then
         (sizes.extract 1 4, strides.extract 1 4,
@@ -397,7 +442,7 @@ partial def dmaRegion (ctx : IRContext OpCode) (op : OperationPtr) (tile : Int �
       let some ch := propInt ctx o "channel" | throw "aie.dma_start: the channel is not an integer"
       let rep := ((propInt ctx o "repeat_count").getD 0).toNat
       if (propInt ctx o "pad_value").any (· != 0) then
-        throw "aie.dma_start: a nonzero pad_value is not supported (T17: padding sends zeros)"
+        throw "aie.dma_start: a nonzero pad_value is not supported (T18: padding sends zeros)"
       let succ := o.getSuccessors! ctx
       let (bds, start) ← bdChain ctx succ[0]! (fun _ => none)
       let id := (← get).chans.size
@@ -468,6 +513,9 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
       match constOf ctx v with
       | some c => return .lit (intVal ctx v c)
       | none =>
+        match st.argSubst[v]? with
+        | some a => return a
+        | none =>
         match regs[v]? with
         | some r => return .reg r
         | none =>
@@ -492,6 +540,9 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         match constOf ctx v with
         | some c => pure (Arg.lit (intVal ctx v c))
         | none =>
+          match (← get).argSubst[v]? with
+          | some a => pure a
+          | none =>
           match rs[v]? with
           | some r => pure (.reg r)
           | none =>
@@ -509,7 +560,7 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         regs := regs.insert (.opResult ⟨o, i⟩) outs[i]!
         setProv (.opResult ⟨o, i⟩) inProv
       nregs := nregs + outs.size
-      out := out.push (.arith (fun rs => evalArith ctx o rs) o.id ins outs)
+      out := out.push (.arith (fun rs => evalArith ctx o rs) (stableOpId ctx o) ins outs)
     else if n == "memref.load" then
       let operands := o.getOperands! ctx
       let b ← bufOf operands[0]!
@@ -595,6 +646,62 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         setProv (.opResult ⟨o, i⟩) (unionBufs pv pe)
       nregs := nregs + results.size
       out := out.push (.ifThen cond thenS elseS thenY elseY results)
+    else if (n == "memref.cast" || n == "memref.memory_space_cast") &&
+        (st.bufOf[(o.getOperands! ctx)[0]!]?).isSome then
+      -- T16: a cast names the buffer its operand names.
+      let b := st.bufOf[(o.getOperands! ctx)[0]!]?.getD 0
+      modify fun es => { es with bufOf := es.bufOf.insert (.opResult ⟨o, 0⟩) b }
+    else if n == "func.call" && ((symProp ctx o "callee").bind (st.funcs[·]?)).isSome then
+      -- T16: a call to a func with a body runs that body, its arguments bound to the operands.
+      let callee := (symProp ctx o "callee").getD ""
+      let f := st.funcs[callee]?.getD o
+      if st.inlineDepth ≥ 16 then throw s!"core: calls to @{callee} nest deeper than 16"
+      let some body := (f.getRegion! ctx 0).getFirstBlock! ctx | throw s!"core: @{callee} has no body"
+      let operands := o.getOperands! ctx
+      let fargs := body.getArguments! ctx
+      if fargs.size != operands.size then throw s!"core: a call to @{callee} with the wrong number of operands"
+      for a in fargs, v in operands do
+        if isMemRefType (v.getType! ctx) then
+          let b ← bufOf v
+          modify fun es => { es with bufOf := es.bufOf.insert a b }
+        else
+          let x ← argOf v
+          match x with
+          | .reg r =>
+            regs := regs.insert a r
+            modify fun es => { es with argSubst := es.argSubst.erase a }
+          | x => modify fun es => { es with argSubst := es.argSubst.insert a x }
+        modify fun es => { es with ptrBufs := es.ptrBufs.erase a }
+        setProv a (provOf v)
+      let ops := blockOps ctx body
+      let (bodyOps, ret) := match ops.back? with
+        | some r => if opName ctx r == "func.return" then (ops.pop, (r.getOperands! ctx)) else (ops, #[])
+        | none => (ops, #[])
+      modify fun es => { es with inlineDepth := es.inlineDepth + 1 }
+      let (stmts, regs', nregs', rs, ws) ← compileStmts ctx bodyOps regs nregs
+      modify fun es => { es with inlineDepth := es.inlineDepth - 1 }
+      regs := regs'
+      nregs := nregs'
+      out := out ++ stmts
+      reads := reads ++ rs
+      writes := writes ++ ws
+      for rv in ret, i in [0:ret.size] do
+        let res : ValuePtr := .opResult ⟨o, i⟩
+        let es ← get
+        if isMemRefType (rv.getType! ctx) then
+          let some b := es.bufOf[rv]? | throw s!"core: @{callee} returns a memref that is not an aie.buffer"
+          modify fun es => { es with bufOf := es.bufOf.insert res b }
+        else
+          match constOf ctx rv, es.argSubst[rv]?, regs[rv]? with
+          | some c, _, _ => modify fun es => { es with argSubst := es.argSubst.insert res (.lit (intVal ctx rv c)) }
+          | none, some a, _ => modify fun es => { es with argSubst := es.argSubst.insert res a }
+          | none, none, some r => regs := regs.insert res r
+          | none, none, none =>
+            match es.outerIvs[rv]? with
+            | some (c, lb, step, trips, w) =>
+              modify fun es => { es with argSubst := es.argSubst.insert res (.outerIv c lb step trips w) }
+            | none => throw s!"core: @{callee} returns a value that is not computed in it"
+        setProv res (provOf rv)
     else
       let operands := o.getOperands! ctx
       -- Escapes the provenance does not follow.
@@ -630,7 +737,7 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         regs := regs.insert r outs[i]!
         if llvmTyped ctx r || addressToInt n then setProv r inProv
       nregs := nregs + outs.size
-      out := out.push (.opaque o.id ins rs ws outs)
+      out := out.push (.opaque (stableOpId ctx o) ins rs ws outs)
       reads := reads ++ rs
       writes := writes ++ ws
   return (out, regs, nregs, reads, writes)
@@ -680,6 +787,33 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
         let operands := o.getOperands! ctx
         if operands.size > 3 then
           throw "core: scf.for with iter_args around lock operations is not supported"
+        let es ← get
+        if es.listing && (operands.extract 0 3).any (constOf ctx · |>.isNone) then
+          -- Listing only: the bounds as a marker, the body laid out once.
+          let argIn (v : ValuePtr) : EM Arg := do
+            match constOf ctx v with
+            | some c => return .lit (intVal ctx v c)
+            | none =>
+              match es.argSubst[v]?, es.coreRegs[v]?, es.outerIvs[v]? with
+              | some a, _, _ => return a
+              | none, some r, _ => return .reg r
+              | none, none, some (c, lb, step, trips, w) => return .outerIv c lb step trips w
+              | none, none, none => throw "core: scf.for bound not computed in the core"
+          let bounds ← (operands.extract 0 3).mapM argIn
+          code := code.push (.exec #[.opaque 0 bounds #[] #[] #[]] es.coreNRegs #[] #[])
+          let c := counters
+          counters := counters + 1
+          code := code.push (.setc c 0)
+          let bodyStart := code.size
+          let some body := (o.getRegion! ctx 0).getFirstBlock! ctx | throw "core: empty scf.for"
+          let iv := (body.getArguments! ctx)[0]!
+          modify fun es => { es with coreRegs := es.coreRegs.insert iv es.coreNRegs, coreNRegs := es.coreNRegs + 1 }
+          let (code', fix', ctr') ← emit (blockOps ctx body).pop code fixups counters
+          code := code'
+          fixups := fix'
+          counters := ctr'
+          code := code.push (.loop c bodyStart)
+          continue
         let some lb := constOf ctx operands[0]! | throw "core: scf.for bounds must be constants"
         let some ub := constOf ctx operands[1]! | throw "core: scf.for bounds must be constants"
         let some st := constOf ctx operands[2]! | throw "core: scf.for bounds must be constants"
@@ -700,6 +834,25 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
         code := code.push (.loop c bodyStart)
       else if n == "scf.yield" then
         pure ()
+      else if n == "scf.if" && (← get).listing && (o.getNumResults! ctx) == 0 then
+        -- Listing only: the condition as a marker, then each region laid out in turn.
+        let es ← get
+        let cv := (o.getOperands! ctx)[0]!
+        let cond : Arg := match constOf ctx cv with
+          | some c => .lit (intVal ctx cv c)
+          | none => match es.argSubst[cv]?, es.coreRegs[cv]? with
+            | some a, _ => a
+            | none, some r => .reg r
+            | none, none => .lit .undef
+        code := code.push (.exec #[.opaque 1 #[cond] #[] #[] #[]] es.coreNRegs #[] #[])
+        for ri in [0:o.getNumRegions! ctx] do
+          if ri > 0 then code := code.push (.exec #[.opaque 2 #[] #[] #[] #[]] es.coreNRegs #[] #[])
+          let some blk := (o.getRegion! ctx ri).getFirstBlock! ctx | continue
+          let (code', fix', ctr') ← emit (blockOps ctx blk) code fixups counters
+          code := code'
+          fixups := fix'
+          counters := ctr'
+        code := code.push (.exec #[.opaque 3 #[] #[] #[] #[]] (← get).coreNRegs #[] #[])
       else if n == "cf.cond_br" || n == "scf.if" || n == "scf.while" then
         throw s!"core: '{n}' is not supported yet"
       else
@@ -721,7 +874,7 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
     code := code.set! at_ (.jmp t)
   return (code, counters)
 
-/-- T16: the BDs of each run of a task, with their iterations applied: as many as the runs, up to
+/-- T17: the BDs of each run of a task, with their iterations applied: as many as the runs, up to
 the least common multiple of the iteration sizes, after which they repeat. Empty when no BD
 iterates. -/
 def iterationRuns (bds : Array BD) (repeatCount : Nat) : Array (Array BD) := Id.run do
@@ -813,6 +966,85 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
     | "aiex.dma_free_task" | "arith.constant" => pure ()
     | n => throw s!"runtime sequence: '{n}' is not supported yet"
 
+/-- The declarations cores refer to: tiles, locks, buffers, and funcs with a body (T16). -/
+def declare (ctx : IRContext OpCode) (o : OperationPtr) : EM Unit := do
+  match opName ctx o with
+  | "aie.tile" =>
+    let some c := propInt ctx o "col" | throw "aie.tile: no col"
+    let some r := propInt ctx o "row" | throw "aie.tile: no row"
+    modify fun st => { st with tiles := st.tiles.insert (.opResult ⟨o, 0⟩) (c, r) }
+  | "aie.lock" =>
+    let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.lock: unknown tile"
+    let id := (propInt ctx o "lockID").getD (-1)
+    let init := (propInt ctx o "init").getD 0
+    modify fun st => { st with
+      locks := st.locks.push (s!"lock ({c}, {r}) #{id}", init),
+      lockOf := st.lockOf.insert (.opResult ⟨o, 0⟩) st.locks.size }
+  | "aie.buffer" | "aie.external_buffer" =>
+    let nm := match findProp (unregProps ctx o) "sym_name" with
+      | some (.stringAttr s) => String.fromUTF8! s.value
+      | _ => "buffer"
+    let b ← newBuffer nm ((ValuePtr.opResult ⟨o, 0⟩).getType! ctx)
+    modify fun st => { st with bufOf := st.bufOf.insert (.opResult ⟨o, 0⟩) b }
+  | "func.func" =>
+    if ((o.getRegion! ctx 0).getFirstBlock! ctx).isSome then
+      if let some nm := symProp ctx o "sym_name" then
+        modify fun st => { st with funcs := st.funcs.insert nm o }
+  | _ => pure ()
+
+def showArg : Arg → String
+  | .reg r => s!"r{r}"
+  | .lit v => showVal v
+  | .outerIv c lb step trips w => s!"iv(c{c}, {lb}, {step}, {trips}, i{w})"
+
+def showArgs (xs : Array Arg) : String := ", ".intercalate (xs.toList.map showArg)
+def showRegs (xs : Array Nat) : String := ", ".intercalate (xs.toList.map (s!"r{·}"))
+def showBufs (xs : Array Nat) : String := ", ".intercalate (xs.toList.map (s!"b{·}"))
+
+/-- A core statement, as text: to compare two versions of a core (T16). Opaque ops and
+arithmetic are named by `stableOpId`. -/
+partial def showStmt : Stmt → String
+  | .arith _ op ins outs => s!"({showRegs outs}) = arith#{op}({showArgs ins})"
+  | .load b idx dst => s!"r{dst} = load b{b}[{showArgs idx}]"
+  | .store src b idx => s!"store {showArg src} -> b{b}[{showArgs idx}]"
+  | .copy a b => s!"copy b{a} -> b{b}"
+  | .forLoop iv w lb ub step body inits carried yields results =>
+    s!"for r{iv}:i{w} = {showArg lb} to {showArg ub} step {showArg step} iter({showRegs carried} = {showArgs inits})       \{ {"; ".intercalate (body.toList.map showStmt)} } yield({showArgs yields}) -> ({showRegs results})"
+  | .ifThen cond t e ty ey results =>
+    s!"if {showArg cond} \{ {"; ".intercalate (t.toList.map showStmt)} } yield({showArgs ty}) else       \{ {"; ".intercalate (e.toList.map showStmt)} } yield({showArgs ey}) -> ({showRegs results})"
+  | .opaque op ins rs ws outs =>
+    s!"({showRegs outs}) = opaque#{op}({showArgs ins}) reads({showBufs rs}) writes({showBufs ws})"
+
+def showInstr : Instr → String
+  | .acq l v => s!"acquire lock{l} {v}"
+  | .rel l v => s!"release lock{l} {v}"
+  | .eff op rs ws => s!"eff#{op} reads({showBufs rs}) writes({showBufs ws})"
+  | .exec stmts n rs ws => s!"exec[{n}] reads({showBufs rs}) writes({showBufs ws}) \{ {"; ".intercalate (stmts.toList.map showStmt)} }"
+  | .jmp t => s!"jmp {t}"
+  | .setc c v => s!"set c{c} = {v}"
+  | .loop c t => s!"loop c{c} -> {t}"
+  | .halt => "halt"
+
+/-- Every core of a device as its model program, each on its own (one refused does not stop the
+others): to compare two versions of a device core by core (T16). -/
+partial def coreListing (ctx : IRContext OpCode) (device : OperationPtr) :
+    Except String (Array (String × Except String (Array String))) := do
+  let some block := (device.getRegion! ctx 0).getFirstBlock! ctx | throw "aie.device: empty"
+  let ops := blockOps ctx block
+  let go : EM (Array (String × Except String (Array String))) := do
+    modify fun st => { st with listing := true }
+    for o in ops do declare ctx o
+    let mut out := #[]
+    for o in ops do
+      if opName ctx o != "aie.core" then continue
+      let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.core: unknown tile"
+      let res ← tryCatch (do let (code, _) ← coreCode ctx o; pure (Except.ok (code.map showInstr)))
+        (fun e => pure (Except.error e))
+      out := out.push (s!"core ({c}, {r})", res)
+    return out
+  let (res, _) ← go.run {}
+  return res
+
 /-- Read an `aie.device`. -/
 partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except String Model := do
   let some block := (device.getRegion! ctx 0).getFirstBlock! ctx | throw "aie.device: empty"
@@ -821,23 +1053,7 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
     -- Declarations first, then programs, so that every reference resolves.
     for o in ops do
       match opName ctx o with
-      | "aie.tile" =>
-        let some c := propInt ctx o "col" | throw "aie.tile: no col"
-        let some r := propInt ctx o "row" | throw "aie.tile: no row"
-        modify fun st => { st with tiles := st.tiles.insert (.opResult ⟨o, 0⟩) (c, r) }
-      | "aie.lock" =>
-        let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.lock: unknown tile"
-        let id := (propInt ctx o "lockID").getD (-1)
-        let init := (propInt ctx o "init").getD 0
-        modify fun st => { st with
-          locks := st.locks.push (s!"lock ({c}, {r}) #{id}", init),
-          lockOf := st.lockOf.insert (.opResult ⟨o, 0⟩) st.locks.size }
-      | "aie.buffer" | "aie.external_buffer" =>
-        let nm := match findProp (unregProps ctx o) "sym_name" with
-          | some (.stringAttr s) => String.fromUTF8! s.value
-          | _ => "buffer"
-        let b ← newBuffer nm ((ValuePtr.opResult ⟨o, 0⟩).getType! ctx)
-        modify fun st => { st with bufOf := st.bufOf.insert (.opResult ⟨o, 0⟩) b }
+      | "aie.tile" | "aie.lock" | "aie.buffer" | "aie.external_buffer" | "func.func" => declare ctx o
       | "aie.shim_dma_allocation" =>
         let some (c, r) := (← get).tiles[(o.getOperands! ctx)[0]!]? | throw "aie.shim_dma_allocation: unknown tile"
         let some (.stringAttr s) := findProp (unregProps ctx o) "sym_name" | throw "shim_dma_allocation: no name"
@@ -889,10 +1105,9 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
       | "aie.runtime_sequence" => runtimeSeq ctx o
       | "aie.tile" | "aie.lock" | "aie.buffer" | "aie.external_buffer" | "aie.shim_dma_allocation"
       | "aie.flow" | "aie.packet_flow" | "aie.end" | "air.channel" | "aie.logical_tile" => pure ()
-      -- A function the cores call: its body is not modeled (a call is opaque, D22).
-      | "func.func" =>
-        if (o.getRegion! ctx 0).getFirstBlock! ctx |>.isSome then
-          throw "aie.device: a func.func with a body is not supported (calls are opaque, D22)"
+      -- A function the cores call: a call to one with a body runs the body (T16); one without
+      -- is opaque (D22).
+      | "func.func" => pure ()
       | n => throw s!"aie.device: '{n}' is not supported yet"
   let ((), st) ← go.run {}
   -- Routes: each sending channel to every channel its flows reach.
@@ -914,15 +1129,15 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
       ds := ds.push d
     pktRoutes := pktRoutes.insert (s, id) ds
   let allBds := st.chans.flatMap (·.bds) ++ st.tasks.flatMap (fun t => t.bds ++ t.runs.flatMap id)
-  -- T16: a run's BDs stay inside their buffers.
+  -- T17: a run's BDs stay inside their buffers.
   for bd in allBds do
     let t := st.buffers[bd.buf]!.2
     if let some q := bd.positions.find? fun q => q != padPos && (q < 0 || (!t.unranked && q ≥ t.numel)) then
       throw s!"aie.dma_bd: an iteration of a BD moves position {q}, outside its buffer of {t.numel} elements"
-  -- T17: only a sending BD pads.
+  -- T18: only a sending BD pads.
   for c in st.chans, ci in [0:st.chans.size] do
     if !c.mm2s && (c.bds ++ (st.tasks.filter (·.chan == ci)).flatMap (·.bds)).any (·.positions.contains padPos) then
-      throw s!"{c.name}: padding on a receiving BD is not supported (T17)"
+      throw s!"{c.name}: padding on a receiving BD is not supported (T18)"
   return { buffers := sizeBarePointers st.buffers allBds,
            hostArgs := st.hostArgs, locks := st.locks, chans := st.chans,
            routes, pktRoutes, cores := st.cores, tasks := st.tasks, runtime := st.runtime }

@@ -1904,6 +1904,37 @@ def MState.resolve (s : MState) (h : HVal) : Option Val :=
   | .result e i => s.results[(e, i)]?
   | .tok _ => none
 
+def bufOfVal (x : Val) : Option Nat := match x with | .buf b => some b | _ => none
+
+/-- A value that is not taken for a buffer. -/
+def noBuf (x : Val) : Val := match x with | .buf _ => .undef | x => x
+
+/-- A value from outside event `v`'s body, as the body reads it once available. A memref result
+of an earlier event names the buffer `resultBufs` gives, as the footprint has it; any other result
+is never taken for a buffer, so the buffers the body touches are those the footprint can name. -/
+def IProgram.resolveIn (ip : IProgram) (s : MState) (h : HVal) : Option Val :=
+  match h with
+  | .result e i => (s.results[(e, i)]?).map fun x =>
+    match ip.resultBufs[(e, i)]? with
+    | some b => .buf b
+    | none => noBuf x
+  | h => s.resolve h
+
+/-- The buffer a value from outside event `v`'s body names, known before running. -/
+def IProgram.envBuf (ip : IProgram) (v : Nat) (o : ValuePtr) : Option Nat :=
+  ip.ctxs[v]!.env[o]? >>= fun
+    | .val (.buf b) => some b
+    | .result e i => ip.resultBufs[(e, i)]?
+    | _ => none
+
+/-- The buffer a value of event `v`'s body names: one of its own, or one from outside, whether or
+not that is available yet. -/
+def IProgram.bufAt (ip : IProgram) (v : Nat) (vals : Std.HashMap ValuePtr Val) (o : ValuePtr) :
+    Option Nat :=
+  match vals[o]? with
+  | some x => bufOfVal x
+  | none => ip.envBuf v o
+
 /-- Memref arguments hold the contents given (`argData`), or else `1000 · argument + element`
 (integers) or an opaque value. -/
 def IProgram.initState (ip : IProgram) : MState := Id.run do
@@ -1923,44 +1954,84 @@ def IProgram.initState (ip : IProgram) : MState := Id.run do
       mem := mem.insert (b, (q : Int)) x
   return { mem }
 
-def IProgram.finishDma (ip : IProgram) (v : Nat) (s : MState) : MState := Id.run do
-  let fail (m : String) : MState := { s with fault := some s!"event {v} (air.dma_memcpy_nd{pathStr ip.ctxs[v]!.path}): {m}" }
-  let some info := ip.dmas[v]? | return fail "no DMA information"
-  let c := ip.ctxs[v]!
-  let res (vp : ValuePtr) : Option Val := c.env[vp]? >>= s.resolve
-  let entries (xs : Array (Int ⊕ ValuePtr)) : Option (Array Int) :=
-    xs.mapM fun | .inl n => some n | .inr vp => res vp >>= Val.toInt?
-  let some (.buf sb) := res info.src.memref | return fail "its source buffer is not available"
-  let some (.buf db) := res info.dst.memref | return fail "its destination buffer is not available"
-  if s.freed.contains sb || s.freed.contains db then return fail "a buffer it uses was deallocated"
+/-- Inserts each place's value, in order. -/
+def insertPairs (mem : Std.HashMap (Nat × Int) Val) (l : List ((Nat × Int) × Val)) :
+    Std.HashMap (Nat × Int) Val :=
+  l.foldl (fun m (bq, x) => m.insert bq x) mem
+
+/-- A DMA's offsets, sizes or strides, from the values `f` gives its operands. -/
+def dmaEntries (f : ValuePtr → Option Val) (xs : Array (Int ⊕ ValuePtr)) : Option (Array Int) :=
+  xs.mapM fun | .inl n => some n | .inr vp => f vp >>= Val.toInt?
+
+/-- All six of a DMA's offsets, sizes and strides, if `f` gives every value they need. -/
+def dmaKnown (f : ValuePtr → Option Val) (info : DmaInfo) :
+    Option (Array Int × Array Int × Array Int × Array Int × Array Int × Array Int) := do
+  pure (← dmaEntries f info.src.offsets, ← dmaEntries f info.src.sizes, ← dmaEntries f info.src.strides,
+    ← dmaEntries f info.dst.offsets, ← dmaEntries f info.dst.sizes, ← dmaEntries f info.dst.strides)
+
+/-- A DMA's source stream (`none` for padding) and destination positions, from its offsets, sizes
+and strides `(so, sz, ss, dO, dz, ds)`, between buffers of types `st` and `dt`. -/
+def dmaPattern (info : DmaInfo) (st dt : MemRefType)
+    (e : Array Int × Array Int × Array Int × Array Int × Array Int × Array Int) :
+    Except String (List (Option Int) × List Int) := do
+  let (so, sz, ss, dO, dz, ds) := e
+  let sdims ← sidePositions st so sz ss
+  let ddims ← sidePositions dt dO dz ds
+  let stream ← srcStream sdims info.padBefore info.padAfter
+  pure (stream, positions ddims)
+
+/-- Positions of a buffer of type `t` named `name` past the extent known before running (D70),
+the first one. -/
+def checkExtent (t : MemRefType) (name : String) (ps : List Int) : Except String Unit :=
+  match ps.find? (· ≥ (t.numel : Int)) with
+  | some p => .error s!"position {p} is past the extent of {name} known before running (D70)"
+  | none => .ok ()
+
+/-- What a DMA does when it runs, from the values `res` gives its operands and the buffers
+deallocated: its source buffer and stream (`none` for padding), its destination buffer and
+positions; or why it faults. -/
+def IProgram.dmaPlan (ip : IProgram) (info : DmaInfo) (res : ValuePtr → Option Val)
+    (freed : Std.HashSet Nat) : Except String (Nat × List (Option Int) × Nat × List Int) := do
+  let some sb := res info.src.memref >>= bufOfVal | throw "its source buffer is not available"
+  let some db := res info.dst.memref >>= bufOfVal | throw "its destination buffer is not available"
+  if freed.contains sb || freed.contains db then throw "a buffer it uses was deallocated"
   let st := ip.buffers[sb]!.type
   let dt := ip.buffers[db]!.type
-  let some so := entries info.src.offsets | return fail "a source offset is not known"
-  let some sz := entries info.src.sizes | return fail "a source size is not known"
-  let some ss := entries info.src.strides | return fail "a source stride is not known"
-  let some dO := entries info.dst.offsets | return fail "a destination offset is not known"
-  let some dz := entries info.dst.sizes | return fail "a destination size is not known"
-  let some ds := entries info.dst.strides | return fail "a destination stride is not known"
-  match (do
-      let sdims ← sidePositions st so sz ss
-      let ddims ← sidePositions dt dO dz ds
-      let stream ← srcStream sdims info.padBefore info.padAfter
-      let dpos := positions ddims
-      if stream.length != dpos.length then
-        throw s!"the source stream has {stream.length} element(s) but the destination pattern {dpos.length} (D20)"
-      checkBounds st ip.buffers[sb]!.name (stream.filterMap id)
-      checkBounds dt ip.buffers[db]!.name dpos
-      pure (stream, dpos) : Except String _) with
-  | .error m => return fail m
-  | .ok (stream, dpos) =>
-    -- Read the whole stream, then write it in order (D21).
-    let vals := stream.map fun
-      | some p => s.mem[(sb, p)]?.getD .undef
-      | none => zeroOf st
-    let mut mem := s.mem
-    for p in dpos, x in vals do
-      mem := mem.insert (db, p) x
-    return { s with mem }
+  let some so := dmaEntries res info.src.offsets | throw "a source offset is not known"
+  let some sz := dmaEntries res info.src.sizes | throw "a source size is not known"
+  let some ss := dmaEntries res info.src.strides | throw "a source stride is not known"
+  let some dO := dmaEntries res info.dst.offsets | throw "a destination offset is not known"
+  let some dz := dmaEntries res info.dst.sizes | throw "a destination size is not known"
+  let some ds := dmaEntries res info.dst.strides | throw "a destination stride is not known"
+  let (stream, dpos) ← dmaPattern info st dt (so, sz, ss, dO, dz, ds)
+  if stream.length != dpos.length then
+    throw s!"the source stream has {stream.length} element(s) but the destination pattern {dpos.length} (D20)"
+  checkBounds st ip.buffers[sb]!.name (stream.filterMap id)
+  checkBounds dt ip.buffers[db]!.name dpos
+  checkExtent st ip.buffers[sb]!.name (stream.filterMap id)
+  checkExtent dt ip.buffers[db]!.name dpos
+  pure (sb, stream, db, dpos)
+
+/-- The values of a DMA's source stream, read from `mem`: padding is zero. -/
+def IProgram.streamVals (ip : IProgram) (mem : Std.HashMap (Nat × Int) Val) (sb : Nat)
+    (stream : List (Option Int)) : List Val :=
+  stream.map fun
+    | some p => mem[(sb, p)]?.getD .undef
+    | none => zeroOf ip.buffers[sb]!.type
+
+/-- A DMA kept whole: its buffers are those the footprint can name (`resolveIn`, D73). It reads
+the whole stream, then writes it in order (D21). -/
+def IProgram.finishDma (ip : IProgram) (v : Nat) (s : MState) : MState :=
+  let fail (m : String) : MState :=
+    { s with fault := some s!"event {v} (air.dma_memcpy_nd{pathStr ip.ctxs[v]!.path}): {m}" }
+  match ip.dmas[v]? with
+  | none => fail "no DMA information"
+  | some info =>
+    match ip.dmaPlan info (fun vp => ip.ctxs[v]!.env[vp]? >>= ip.resolveIn s) s.freed with
+    | .error m => fail m
+    | .ok (sb, stream, db, dpos) =>
+      let vals := ip.streamVals s.mem sb stream
+      { s with mem := insertPairs s.mem ((dpos.zip vals).map fun (p, x) => ((db, p), x)) }
 
 /-- A memref, or a tensor (which `bufferization.to_tensor` makes a buffer of its own, D22c). -/
 def isBufferLike (t : TypeAttr) : Bool := isMemRefType t || (typeString t).startsWith "tensor<"
@@ -2017,7 +2088,7 @@ def IProgram.bodyPositions (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) :
 
 /-- D22b: an op whose effects stay within its memref operands' elements: a linalg op, or
 `memref.copy` (upstream semantics). -/
-def elementwiseOp (name : String) : Bool := name.startsWith "linalg." || name == "memref.copy"
+def elementwiseOp (name : String) : Bool := name.startsWith "linalg."
 
 /-- The source and target of an op that copies element by element, in order (upstream
 semantics): `memref.copy`; `bufferization.to_tensor`, a snapshot of its buffer (D22c);
@@ -2032,12 +2103,10 @@ def copyLike (ctx : IRContext OpCode) (inner : OperationPtr) : Option (ValuePtr 
       inner.getNumResults! ctx == 0 then some (operands[0]!, operands[1]!)
   else none
 
-/-- The memref operands an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target. -/
+/-- The memref operands a linalg op writes: its `outs`. -/
 def writtenOperands (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValuePtr :=
-  let name := opName ctx inner
   let operands := inner.getOperands! ctx
-  if name == "memref.copy" then operands.extract 1 2
-  else match denseInts (findProp (unregProps ctx inner) "operandSegmentSizes") with
+  match denseInts (findProp (unregProps ctx inner) "operandSegmentSizes") with
     | some #[nIns, nOuts] => operands.extract nIns.toNat (nIns.toNat + nOuts.toNat)
     | _ => operands
 
@@ -2073,188 +2142,346 @@ def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : Valu
     | _ => (memrefOperands ctx inner).filterMap bufOf
   else (memrefOperands ctx inner).filterMap bufOf
 
-def IProgram.finishExecute (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState) : MState := Id.run do
+/-- What an `air.execute` (or synchronous op) body computes as it runs: the values of its ops,
+the memory, and the buffers deallocated. -/
+structure ExecSt where
+  vals : Std.HashMap ValuePtr Val := {}
+  mem : Std.HashMap (Nat × Int) Val
+  freed : Std.HashSet Nat
+
+/-- The linear position of an index tuple in a buffer of `shape` and `strides`, each index
+within its dimension; `toInt` reads an index. -/
+def linearPos {α : Type} (toInt : α → Option Int) (shape : List Nat) (strides : List Int)
+    (idx : List α) : Except String Int :=
+  (idx.zip (shape.zip strides)).foldlM (fun q (i, d, stv) =>
+    match toInt i with
+    | none => .error "an index is not a known integer"
+    | some n =>
+      if n < 0 || n ≥ (d : Int) then .error s!"index {n} is outside a dimension of size {d}"
+      else .ok (q + n * stv)) 0
+
+/-- Inserts at each place of `ps` the value `f` gives for it, in order. -/
+def insertAll (mem : Std.HashMap (Nat × Int) Val) (ps : List (Nat × Int)) (f : Nat × Int → Val) :
+    Std.HashMap (Nat × Int) Val :=
+  insertPairs mem (ps.map fun bq => (bq, f bq))
+
+/-- Copies element by element from `pa` in buffer `a` to `pb` in buffer `b`, in order, each read
+from the memory as the copy has left it so far. -/
+def copyElems (mem : Std.HashMap (Nat × Int) Val) (a : Nat) (pa : List Int) (b : Nat)
+    (pb : List Int) : Std.HashMap (Nat × Int) Val :=
+  (pa.zip pb).foldl (fun m (qa, qb) => m.insert (b, qb) (m[(a, qa)]?.getD .undef)) mem
+
+/-- The value of operand `o` of an op named `iname`: a value of the body, or one from outside. -/
+def IProgram.readIn (ip : IProgram) (v : Nat) (s : MState) (vals : Std.HashMap ValuePtr Val)
+    (iname : String) (o : ValuePtr) : Except String Val :=
+  match vals[o]? with
+  | some x => .ok x
+  | none =>
+    match ip.ctxs[v]!.env[o]? with
+    | some h =>
+      match ip.resolveIn s h with
+      | some x => .ok x
+      | none =>
+        let src := match h with | .result e' _ => s!"event {e'}" | _ => "a token"
+        .error s!"'{iname}' read a result of {src} before it was available"
+    | none => .error s!"'{iname}' read a value that is not available"
+
+/-- The values of an op's operands: a value of the body, or one from outside. -/
+def IProgram.execIns (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState)
+    (vals : Std.HashMap ValuePtr Val) (inner : OperationPtr) : Except String (Array Val) := do
+  let ops := (inner.getOperands! ctx).toList.filter fun o => !Air.isAsyncToken (o.getType! ctx).val
+  let ins ← ops.mapM (ip.readIn v s vals (opName ctx inner))
+  return ins.toArray
+
+/-- The values the results of an op get, by index, where `f` gives one. -/
+def insertResults (vals : Std.HashMap ValuePtr Val) (inner : OperationPtr) (n : Nat)
+    (f : Nat → Option Val) : Std.HashMap ValuePtr Val :=
+  (List.range n).foldl (fun vs i => match f i with
+    | some x => vs.insert (.opResult ⟨inner, i⟩) x
+    | none => vs) vals
+
+/-- What an op of an `air.execute` body is, for its effect (`execOp`) and its footprint
+(`opFootprint`) alike. -/
+inductive OpKind where
+  | alloc | view | dealloc | load | store | affineLoad | affineStore | arith | affineApply
+  /-- An element-by-element copy between places the footprint knows (D22a, D22c). -/
+  | copyLike
+  /-- A linalg op or `memref.copy` on places the footprint knows (D22b). -/
+  | elementwise
+  /-- Anything else: not interpreted (D22). -/
+  | other
+deriving DecidableEq, Inhabited
+
+/-- What an op is, from its name and whether the footprint knows the places of a copy (`copyOk`)
+or of every memref operand (`elemOk`). -/
+def kindOf (iname : String) (copyOk elemOk : Bool) : OpKind :=
+  if iname == "memref.alloc" then .alloc
+  else if viewOps.contains iname then .view
+  else if iname == "memref.dealloc" then .dealloc
+  else if iname == "memref.load" then .load
+  else if iname == "memref.store" then .store
+  else if iname == "affine.load" then .affineLoad
+  else if iname == "affine.store" then .affineStore
+  else if iname.startsWith "arith." then .arith
+  else if iname == "affine.apply" then .affineApply
+  else if copyOk then .copyLike
+  else if elemOk then .elementwise
+  else .other
+
+def opKind (ctx : IRContext OpCode) (bpos : Std.HashMap ValuePtr (Nat × Array Int))
+    (inner : OperationPtr) : OpKind :=
+  kindOf (opName ctx inner)
+    ((copyLike ctx inner).any fun (sv, dv) => bpos.contains sv && bpos.contains dv)
+    (elementwiseOp (opName ctx inner) &&
+      ((inner.getOperands! ctx).filter (fun o => isMemRefType (o.getType! ctx))).all bpos.contains)
+
+/-- A value as the body sees it: one of its own, or one from outside. -/
+def IProgram.lookupVal (ip : IProgram) (v : Nat) (s : MState) (vals : Std.HashMap ValuePtr Val)
+    (m : ValuePtr) : Option Val :=
+  vals[m]? <|> (ip.ctxs[v]!.env[m]? >>= ip.resolveIn s)
+
+def notMemRefResult (ctx : IRContext OpCode) (inner : OperationPtr) (i : Nat) : Bool :=
+  !isMemRefType ((ValuePtr.opResult ⟨inner, i⟩).getType! ctx)
+
+def IProgram.execAlloc (ip : IProgram) (v : Nat) (st : ExecSt) (inner : OperationPtr) : ExecSt :=
+  match ip.ctxs[v]!.allocBufs[inner]? with
+  | some b => { st with vals := st.vals.insert (.opResult ⟨inner, 0⟩) (.buf b), freed := st.freed.erase b }
+  | none => st
+
+def execView (st : ExecSt) (inner : OperationPtr) (ins : Array Val) : ExecSt :=
+  match ins[0]? with
+  | some x => { st with vals := st.vals.insert (.opResult ⟨inner, 0⟩) x }
+  | none => st
+
+def IProgram.execDealloc (ip : IProgram) (s : MState) (st : ExecSt) (ins : Array Val) :
+    Except String ExecSt :=
+  match ins[0]? >>= bufOfVal with
+  | none => .error "memref.dealloc of an unknown buffer"
+  | some b =>
+    if st.freed.contains b then .error s!"{ip.buffers[b]!.name} deallocated twice"
+    else .ok { st with freed := if s.lenient then st.freed else st.freed.insert b }
+
+/-- The place a `memref.load` / `memref.store` addresses: its buffer, the first index at `first`. -/
+def IProgram.execPlace (ip : IProgram) (what unknown : String) (st : ExecSt) (ins : Array Val)
+    (bufAt first : Nat) : Except String (Nat × Int) :=
+  match ins[bufAt]? >>= bufOfVal with
+  | none => .error unknown
+  | some b =>
+    if st.freed.contains b then .error s!"{what} after {ip.buffers[b]!.name} was deallocated"
+    else
+      let t := ip.buffers[b]!.type
+      let idx := (ins.extract first ins.size).toList
+      if idx.length != t.shape.length then .error s!"{what}: wrong number of indices"
+      else match linearPos Val.toInt? t.shape t.strides idx with
+        | .error m => .error s!"{what}: {m}"
+        | .ok q => .ok (b, q)
+
+def IProgram.execLoad (ip : IProgram) (st : ExecSt) (inner : OperationPtr) (ins : Array Val) :
+    Except String ExecSt := do
+  let (b, q) ← ip.execPlace "memref.load" "memref.load of an unknown buffer" st ins 0 1
+  return { st with vals := st.vals.insert (.opResult ⟨inner, 0⟩) (noBuf (st.mem[(b, q)]?.getD .undef)) }
+
+def IProgram.execStore (ip : IProgram) (st : ExecSt) (ins : Array Val) : Except String ExecSt := do
+  let (b, q) ← ip.execPlace "memref.store" "memref.store to an unknown buffer" st ins 1 2
+  return { st with mem := st.mem.insert (b, q) ins[0]! }
+
+/-- The place an `affine.load` / `affine.store` addresses. -/
+def IProgram.execAffinePlace (ctx : IRContext OpCode) (ip : IProgram) (what : String) (st : ExecSt)
+    (inner : OperationPtr) (ins : Array Val) (bufAt first : Nat) : Except String (Nat × Int) :=
+  match ins[bufAt]? >>= bufOfVal with
+  | none => .error s!"{what} of an unknown buffer"
+  | some b =>
+    if st.freed.contains b then .error s!"{what} after {ip.buffers[b]!.name} was deallocated"
+    else match (ins.extract first ins.size).toList.mapM Val.toInt? with
+      | none => .error s!"{what}: an index is not a known integer"
+      | some ns =>
+        match affineIndices ctx inner ns with
+        | .error m => .error s!"{what}: {m}"
+        | .ok idx =>
+          let t := ip.buffers[b]!.type
+          if idx.length != t.shape.length then .error s!"{what}: wrong number of indices"
+          else match linearPos some t.shape t.strides idx with
+            | .error m => .error s!"{what}: {m}"
+            | .ok q => .ok (b, q)
+
+def IProgram.execAffineLoad (ctx : IRContext OpCode) (ip : IProgram) (st : ExecSt)
+    (inner : OperationPtr) (ins : Array Val) : Except String ExecSt := do
+  let (b, q) ← ip.execAffinePlace ctx "affine.load" st inner ins 0 1
+  return { st with vals := st.vals.insert (.opResult ⟨inner, 0⟩) (noBuf (st.mem[(b, q)]?.getD .undef)) }
+
+def IProgram.execAffineStore (ctx : IRContext OpCode) (ip : IProgram) (st : ExecSt)
+    (inner : OperationPtr) (ins : Array Val) : Except String ExecSt := do
+  let (b, q) ← ip.execAffinePlace ctx "affine.store" st inner ins 1 2
+  return { st with mem := st.mem.insert (b, q) ins[0]! }
+
+def execArith (ctx : IRContext OpCode) (st : ExecSt) (inner : OperationPtr) (ins : Array Val) :
+    Except String ExecSt :=
+  let nRes := inner.getNumResults! ctx
+  match ins.toList.mapM toRuntime? with
+  | some rs =>
+    match evalArith ctx inner rs.toArray with
+    | .ok results => .ok { st with vals := insertResults st.vals inner results.size fun i => results[i]?.map .rv }
+    | .error m =>
+      if isIntegerResult ctx inner then .error m
+      -- A float result: opaque (D22).
+      else .ok { st with vals := insertResults st.vals inner nRes fun i => some (opaqueOf inner ins.toList i) }
+  | none =>
+    let r : Val := if ins.any (· == .undef) then .undef else opaqueOf inner ins.toList 0
+    .ok { st with vals := insertResults st.vals inner nRes fun _ => some r }
+
+def execAffineApply (ctx : IRContext OpCode) (st : ExecSt) (inner : OperationPtr) (ins : Array Val) :
+    Except String ExecSt :=
+  -- On values events computed (D45): the map, evaluated when the event runs.
+  match affineText ctx inner "map" with
+  | none => .error "affine.apply: missing map"
+  | some map =>
+    let nDims := Affine.numDims "affine_map" map
+    let res := ValuePtr.opResult ⟨inner, 0⟩
+    match ins.toList.mapM Val.toInt? with
+    | some ns =>
+      match Affine.evalMap map (ns.take nDims) (ns.drop nDims) with
+      | .ok [r] => .ok { st with vals := st.vals.insert res (intVal ctx res r) }
+      | .ok _ => .error "affine.apply: the map does not have one result"
+      | .error m => .error s!"affine.apply: {m}"
+    | none => .ok { st with vals := st.vals.insert res .undef }
+
+/-- Writing `src` at positions `pb` of buffer `b`, in order. -/
+def copyPairs (b : Nat) (pb : Array Int) (src : Array Val) : List ((Nat × Int) × Val) :=
+  (pb.toList.zip src.toList).map fun (q, x) => ((b, q), x)
+
+def execCopyLike (ctx : IRContext OpCode) (bpos : Std.HashMap ValuePtr (Nat × Array Int))
+    (st : ExecSt) (inner : OperationPtr) : Except String ExecSt :=
+  let iname := opName ctx inner
+  -- D22a, D22c: element by element, in order, between positions the footprint has.
+  match copyLike ctx inner with
+  | none => .error s!"'{iname}': no source and target"
+  | some (sv, dv) =>
+    let (a, pa) := bpos[sv]!
+    let (b, pb) := bpos[dv]!
+    if st.freed.contains a || st.freed.contains b then
+      .error s!"'{iname}' used a buffer after it was deallocated"
+    else if pa.size != pb.size then .error s!"'{iname}' between buffers of different sizes"
+    else
+      -- All reads before any write (the source as it was).
+      let src := pa.map fun q => st.mem[(a, q)]?.getD .undef
+      let vals := if iname == "bufferization.to_tensor" then
+          st.vals.insert (.opResult ⟨inner, 0⟩) (.buf b) else st.vals
+      .ok { st with vals, mem := insertPairs st.mem (copyPairs b pb src) }
+
+def IProgram.execElementwise (ctx : IRContext OpCode) (ip : IProgram)
+    (bpos : Std.HashMap ValuePtr (Nat × Array Int)) (st : ExecSt) (inner : OperationPtr)
+    (ins : Array Val) : Except String ExecSt :=
+  let iname := opName ctx inner
+  let operands := inner.getOperands! ctx
+  -- D22b: a linalg op whose operands' elements are all known reads and writes only those
+  -- (upstream semantics), as its footprint says.
+  let mops := operands.filter (fun o => isMemRefType (o.getType! ctx))
+  match mops.find? (fun o => st.freed.contains bpos[o]!.1) with
+  | some o => .error s!"'{iname}' used {ip.buffers[bpos[o]!.1]!.name} after it was deallocated"
+  | none =>
+    let unread := unreadOutputs ctx inner
+    let readVals := ins.toList ++ (mops.filter (!unread.contains ·)).toList.flatMap fun o =>
+      let (b, ps) := bpos[o]!
+      ps.toList.map fun q => st.mem[(b, q)]?.getD .undef
+    let h := hashInputs readVals
+    let writes := ((writtenOperands ctx inner).toList.filterMap (bpos[·]?)).flatMap fun (b, ps) =>
+      ps.toList.map (b, ·)
+    .ok { st with
+      vals := insertResults st.vals inner (inner.getNumResults! ctx) (fun i =>
+        if notMemRefResult ctx inner i then some (opaqueOfH inner h (1000000 + i)) else none),
+      mem := insertAll st.mem writes (fun (_, q) => opaqueOfH inner h q.toNat) }
+
+/-- Whether a `memref.copy` is between whole buffers, both known. -/
+def IProgram.wholeCopy (ctx : IRContext OpCode) (ip : IProgram) (inner : OperationPtr)
+    (ins : Array Val) : Bool :=
+  opName ctx inner == "memref.copy" && ins.size == 2 && (ins[0]! matches .buf _) &&
+    (ins[1]! matches .buf _) &&
+    ((inner.getOperands! ctx).toList.all fun o =>
+      let t := typeString (o.getType! ctx)
+      isMemRefType (o.getType! ctx) && !((t.splitOn "strided").length > 1) &&
+        (match parseMemRefType t, bufOfVal (ins[0]!) with
+          | .ok ty, some a => ty.numel == ip.buffers[a]!.type.numel
+          | _, _ => false))
+
+/-- The places of buffer `b`, in order. -/
+def IProgram.placesOf (ip : IProgram) (b : Nat) : List Int :=
+  (List.range ip.buffers[b]!.type.numel).map fun (q : Nat) => (q : Int)
+
+/-- Not interpreted (D22), unless it is a `memref.copy` between whole buffers. -/
+def IProgram.execOther (ctx : IRContext OpCode) (ip : IProgram) (v : Nat)
+    (st : ExecSt) (inner : OperationPtr) (ins : Array Val) : Except String ExecSt :=
+  let iname := opName ctx inner
+  let bufOf := ip.bufAt v st.vals
+  if ip.wholeCopy ctx inner ins then
+    -- Upstream memref.copy on whole buffers: element by element (a refinement of D22's opaque
+    -- value; the footprint is unchanged).
+    match bufOfVal ins[0]!, bufOfVal ins[1]! with
+    | none, _ => .error "memref.copy of an unknown buffer"
+    | some _, none => .error "memref.copy to an unknown buffer"
+    | some a, some b =>
+      if st.freed.contains a || st.freed.contains b then .error "memref.copy on a deallocated buffer"
+      else if ip.buffers[a]!.type.numel != ip.buffers[b]!.type.numel then
+        .error "memref.copy between buffers of different sizes"
+      else .ok { st with mem := copyElems st.mem a (ip.placesOf a) b (ip.placesOf a) }
+  else
+    let bufs := (memrefOperands ctx inner).filterMap bufOf
+    match bufs.find? st.freed.contains with
+    | some b => .error s!"'{iname}' used {ip.buffers[b]!.name} after it was deallocated"
+    | none =>
+      let unread := (unreadOutputs ctx inner).filterMap bufOf
+      let readVals := ins.toList ++ (bufs.filter (!unread.contains ·)).toList.flatMap fun b =>
+        (ip.placesOf b).map fun q => st.mem[(b, q)]?.getD .undef
+      let h := hashInputs readVals
+      let writes := (writtenBuffers ctx inner bufOf).toList.flatMap fun b =>
+        (ip.placesOf b).map (b, ·)
+      .ok { st with
+        vals := insertResults st.vals inner (inner.getNumResults! ctx) (fun i =>
+          if notMemRefResult ctx inner i then some (opaqueOfH inner h (1000000 + i)) else none),
+        mem := insertAll st.mem writes (fun (_, q) => opaqueOfH inner h q.toNat) }
+
+/-- One op of event `v`'s body (`finishExecute`), on state `s` before the body ran: the state
+after it, or why it faults. -/
+def IProgram.execOp (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState)
+    (bpos : Std.HashMap ValuePtr (Nat × Array Int)) (st : ExecSt) (inner : OperationPtr) :
+    Except String ExecSt := do
+  let ins ← ip.execIns ctx v s st.vals inner
+  match opKind ctx bpos inner with
+  | .alloc => return ip.execAlloc v st inner
+  | .view => return execView st inner ins
+  | .dealloc => ip.execDealloc s st ins
+  | .load => ip.execLoad st inner ins
+  | .store => ip.execStore st ins
+  | .affineLoad => ip.execAffineLoad ctx st inner ins
+  | .affineStore => ip.execAffineStore ctx st inner ins
+  | .arith => execArith ctx st inner ins
+  | .affineApply => execAffineApply ctx st inner ins
+  | .copyLike => execCopyLike ctx bpos st inner
+  | .elementwise => ip.execElementwise ctx bpos st inner ins
+  | .other => ip.execOther ctx v st inner ins
+
+/-- The values event `v`'s body yields, in order, once it ran to `st`; `none` if one is not
+available. -/
+def IProgram.yieldVals (ip : IProgram) (v : Nat) (s : MState) (st : ExecSt) (ys : Array ValuePtr) :
+    Option (List Val) :=
+  ys.toList.mapM fun y => st.vals[y]? <|> (ip.ctxs[v]!.env[y]? >>= s.resolve)
+
+/-- The results of event `v`: result `i + 1` is the `i`-th value yielded. -/
+def insertYields (results : Std.HashMap (Nat × Nat) Val) (v : Nat) (xs : List Val) :
+    Std.HashMap (Nat × Nat) Val :=
+  xs.zipIdx.foldl (fun r (x, i) => r.insert (v, i + 1) x) results
+
+def IProgram.finishExecute (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState) : MState :=
   let c := ip.ctxs[v]!
   let e := ip.prog.events[v]!
   -- D22b: the elements the body's memref values name, as the footprint has them.
   let bpos := ip.bodyPositions ctx v
   let fail (m : String) : MState := { s with fault := some s!"event {v}{pathStr c.path}: {m}" }
-  let mut vals : Std.HashMap ValuePtr Val := {}
-  let mut mem := s.mem
-  let mut freed := s.freed
-  for inner in e.body do
-    let iname := opName ctx inner
-    let operands := inner.getOperands! ctx
-    let mut ins := #[]
-    for o in operands do
-      if Air.isAsyncToken (o.getType! ctx).val then continue
-      match vals[o]? with
-      | some x => ins := ins.push x
-      | none =>
-        match c.env[o]? with
-        | some h =>
-          match s.resolve h with
-          | some x => ins := ins.push x
-          | none =>
-            let src := match h with | .result e' _ => s!"event {e'}" | _ => "a token"
-            return fail s!"'{iname}' read a result of {src} before it was available"
-        | none => return fail s!"'{iname}' read a value that is not available"
-    let lookup (m : ValuePtr) : Option Val := vals[m]? <|> (c.env[m]? >>= s.resolve)
-    let bufOfVal (x : Val) : Option Nat := match x with | .buf b => some b | _ => none
-    let position (b : Nat) (idx : Array Val) : Except String Int := do
-      let t := ip.buffers[b]!.type
-      if idx.size != t.shape.length then throw "wrong number of indices"
-      let mut q : Int := 0
-      for i in idx, d in t.shape, stv in t.strides do
-        let some n := i.toInt? | throw "an index is not a known integer"
-        if n < 0 || n ≥ d then throw s!"index {n} is outside a dimension of size {d}"
-        q := q + n * stv
-      return q
-    if iname == "memref.alloc" then
-      if let some b := c.allocBufs[inner]? then
-        vals := vals.insert (.opResult ⟨inner, 0⟩) (.buf b)
-        freed := freed.erase b
-    else if viewOps.contains iname then
-      if let some x := ins[0]? then vals := vals.insert (.opResult ⟨inner, 0⟩) x
-    else if iname == "memref.dealloc" then
-      let some b := ins[0]? >>= bufOfVal | return fail "memref.dealloc of an unknown buffer"
-      if freed.contains b then return fail s!"{ip.buffers[b]!.name} deallocated twice"
-      if !s.lenient then freed := freed.insert b
-    else if iname == "memref.load" then
-      let some b := ins[0]? >>= bufOfVal | return fail "memref.load of an unknown buffer"
-      if freed.contains b then return fail s!"memref.load after {ip.buffers[b]!.name} was deallocated"
-      match position b (ins.extract 1 ins.size) with
-      | .error m => return fail s!"memref.load: {m}"
-      | .ok q => vals := vals.insert (.opResult ⟨inner, 0⟩) (mem[(b, q)]?.getD .undef)
-    else if iname == "memref.store" then
-      let some b := ins[1]? >>= bufOfVal | return fail "memref.store to an unknown buffer"
-      if freed.contains b then return fail s!"memref.store after {ip.buffers[b]!.name} was deallocated"
-      match position b (ins.extract 2 ins.size) with
-      | .error m => return fail s!"memref.store: {m}"
-      | .ok q => mem := mem.insert (b, q) ins[0]!
-    else if iname == "affine.load" || iname == "affine.store" then
-      let isLoad := iname == "affine.load"
-      let some b := ins[if isLoad then 0 else 1]? >>= bufOfVal
-        | return fail s!"{iname} of an unknown buffer"
-      if freed.contains b then return fail s!"{iname} after {ip.buffers[b]!.name} was deallocated"
-      let some ns := (ins.extract (if isLoad then 1 else 2) ins.size).toList.mapM Val.toInt?
-        | return fail s!"{iname}: an index is not a known integer"
-      match affineIndices ctx inner ns with
-      | .error m => return fail s!"{iname}: {m}"
-      | .ok idx =>
-        let t := ip.buffers[b]!.type
-        if idx.length != t.shape.length then return fail s!"{iname}: wrong number of indices"
-        let mut q : Int := 0
-        for n in idx, d in t.shape, stv in t.strides do
-          if n < 0 || n ≥ d then return fail s!"{iname}: index {n} is outside a dimension of size {d}"
-          q := q + n * stv
-        if isLoad then vals := vals.insert (.opResult ⟨inner, 0⟩) (mem[(b, q)]?.getD .undef)
-        else mem := mem.insert (b, q) ins[0]!
-    else if iname.startsWith "arith." then
-      match ins.toList.mapM toRuntime? with
-      | some rs =>
-        match evalArith ctx inner rs.toArray with
-        | .ok results =>
-          for r in results, i in [0:results.size] do
-            vals := vals.insert (.opResult ⟨inner, i⟩) (.rv r)
-        | .error m =>
-          if isIntegerResult ctx inner then return fail m
-          -- A float result: opaque (D22).
-          for i in [0:inner.getNumResults! ctx] do
-            vals := vals.insert (.opResult ⟨inner, i⟩) (opaqueOf inner ins.toList i)
-      | none =>
-        let r : Val := if ins.any (· == .undef) then .undef else opaqueOf inner ins.toList 0
-        for i in [0:inner.getNumResults! ctx] do vals := vals.insert (.opResult ⟨inner, i⟩) r
-    else if iname == "affine.apply" then
-      -- On values events computed (D45): the map, evaluated when the event runs.
-      let some map := affineText ctx inner "map" | return fail "affine.apply: missing map"
-      let nDims := Affine.numDims "affine_map" map
-      let res := ValuePtr.opResult ⟨inner, 0⟩
-      match ins.toList.mapM Val.toInt? with
-      | some ns =>
-        match Affine.evalMap map (ns.take nDims) (ns.drop nDims) with
-        | .ok [r] => vals := vals.insert res (intVal ctx res r)
-        | .ok _ => return fail "affine.apply: the map does not have one result"
-        | .error m => return fail s!"affine.apply: {m}"
-      | none => vals := vals.insert res .undef
-    else if (copyLike ctx inner).any fun (sv, dv) => bpos.contains sv && bpos.contains dv then
-      -- D22a, D22c: element by element, in order, between positions the footprint has.
-      let some (sv, dv) := copyLike ctx inner | return fail s!"'{iname}': no source and target"
-      let (a, pa) := bpos[sv]!
-      let (b, pb) := bpos[dv]!
-      if freed.contains a || freed.contains b then
-        return fail s!"'{iname}' used a buffer after it was deallocated"
-      if pa.size != pb.size then return fail s!"'{iname}' between buffers of different sizes"
-      let src := pa.map fun q => mem[(a, q)]?.getD .undef
-      for q in pb, x in src do
-        mem := mem.insert (b, q) x
-      if iname == "bufferization.to_tensor" then
-        vals := vals.insert (.opResult ⟨inner, 0⟩) (.buf b)
-    else if elementwiseOp iname &&
-        (operands.filter (fun o => isMemRefType (o.getType! ctx))).all bpos.contains then
-      -- D22b: a linalg op or memref.copy whose operands' elements are all known reads and writes
-      -- only those (upstream semantics), as its footprint says.
-      let mops := operands.filter (fun o => isMemRefType (o.getType! ctx))
-      for o in mops do
-        if freed.contains bpos[o]!.1 then
-          return fail s!"'{iname}' used {ip.buffers[bpos[o]!.1]!.name} after it was deallocated"
-      if iname == "memref.copy" then
-        let (a, pa) := bpos[operands[0]!]!
-        let (b, pb) := bpos[operands[1]!]!
-        if pa.size != pb.size then return fail "memref.copy between views of different sizes"
-        let src := pa.map fun q => mem[(a, q)]?.getD .undef
-        for q in pb, x in src do
-          mem := mem.insert (b, q) x
-      else
-        let unread := unreadOutputs ctx inner
-        let readVals := ins.toList ++ (mops.filter (!unread.contains ·)).toList.flatMap fun o =>
-          let (b, ps) := bpos[o]!
-          ps.toList.map fun q => mem[(b, q)]?.getD .undef
-        let h := hashInputs readVals
-        for o in writtenOperands ctx inner do
-          if let some (b, ps) := bpos[o]? then
-            for q in ps do
-              mem := mem.insert (b, q) (opaqueOfH inner h q.toNat)
-        for i in [0:inner.getNumResults! ctx] do
-          if !isMemRefType ((ValuePtr.opResult ⟨inner, i⟩).getType! ctx) then
-            vals := vals.insert (.opResult ⟨inner, i⟩) (opaqueOfH inner h (1000000 + i))
-    else if iname == "memref.copy" && ins.size == 2 && (ins[0]! matches .buf _) && (ins[1]! matches .buf _) &&
-        (operands.toList.all fun o =>
-          let t := typeString (o.getType! ctx)
-          !((t.splitOn "strided").length > 1) &&
-            (match parseMemRefType t, bufOfVal (ins[0]!) with
-              | .ok ty, some a => ty.numel == ip.buffers[a]!.type.numel
-              | _, _ => false)) then
-      -- Upstream memref.copy on whole buffers: element by element (a refinement of D22's opaque
-      -- value; the footprint is unchanged).
-      let some a := bufOfVal ins[0]! | return fail "memref.copy of an unknown buffer"
-      let some b := bufOfVal ins[1]! | return fail "memref.copy to an unknown buffer"
-      if freed.contains a || freed.contains b then return fail "memref.copy on a deallocated buffer"
-      let n := ip.buffers[a]!.type.numel
-      if n != ip.buffers[b]!.type.numel then return fail "memref.copy between buffers of different sizes"
-      for q in [0:n] do
-        mem := mem.insert (b, (q : Int)) (mem[(a, (q : Int))]?.getD .undef)
-    else
-      -- Not interpreted (D22).
-      let bufs := (memrefOperands ctx inner).filterMap fun m => lookup m >>= bufOfVal
-      for b in bufs do
-        if freed.contains b then return fail s!"'{iname}' used {ip.buffers[b]!.name} after it was deallocated"
-      let unread := (unreadOutputs ctx inner).filterMap fun m => lookup m >>= bufOfVal
-      let readVals := ins.toList ++ (bufs.filter (!unread.contains ·)).toList.flatMap fun b =>
-        (List.range ip.buffers[b]!.type.numel).map fun (q : Nat) => mem[(b, (q : Int))]?.getD .undef
-      let h := hashInputs readVals
-      for b in writtenBuffers ctx inner (fun m => lookup m >>= bufOfVal) do
-        for q in [0:ip.buffers[b]!.type.numel] do
-          mem := mem.insert (b, (q : Int)) (opaqueOfH inner h q)
-      for i in [0:inner.getNumResults! ctx] do
-        if !isMemRefType ((ValuePtr.opResult ⟨inner, i⟩).getType! ctx) then
-          vals := vals.insert (.opResult ⟨inner, i⟩) (opaqueOfH inner h (1000000 + i))
-  let mut results := s.results
-  for y in e.yields, i in [0:e.yields.size] do
-    match vals[y]? <|> (c.env[y]? >>= s.resolve) with
-    | some x => results := results.insert (v, i + 1) x
-    | none => return fail "it yields a value that was not available"
-  return { s with results, mem, freed }
+  match e.body.foldlM (ip.execOp ctx v s bpos) { mem := s.mem, freed := s.freed } with
+  | .error m => fail m
+  | .ok st =>
+    match ip.yieldVals v s st e.yields with
+    | none => fail "it yields a value that was not available"
+    | some xs => { s with results := insertYields s.results v xs, mem := st.mem, freed := st.freed }
 
 def IProgram.finish (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState) : MState :=
   if s.fault.isSome then s else
@@ -2324,138 +2551,202 @@ def IProgram.staticDma (ip : IProgram) (v : Nat) :
 
 /-! ### Footprints -/
 
+/-- What the footprint of a body knows before running: the values of its ops computed from
+constants, and the buffer each memref value names. -/
+structure FpSt where
+  vals : Std.HashMap ValuePtr Val := {}
+  localBuf : Std.HashMap ValuePtr Nat := {}
+
+/-- The buffer a memref value of event `v`'s body names, as known before running. -/
+def IProgram.fpBufOf (ip : IProgram) (v : Nat) (st : FpSt) (o : ValuePtr) : Option Nat :=
+  st.localBuf[o]? <|> ip.envBuf v o
+
+/-- A value of event `v`'s body, as known before running. -/
+def IProgram.fpValOf (ip : IProgram) (v : Nat) (st : FpSt) (o : ValuePtr) : Option Val :=
+  st.vals[o]? <|> (ip.ctxs[v]!.env[o]? >>= fun | .val x => some x | _ => none)
+
+/-- The linear position of indices `idx` in buffer `b`, as known before running. -/
+def IProgram.fpIndex (ip : IProgram) (v : Nat) (st : FpSt) (b : Nat) (idx : List ValuePtr) :
+    Option Int :=
+  let t := ip.buffers[b]!.type
+  if idx.length != t.shape.length then none
+  else match idx.mapM fun i => ip.fpValOf v st i >>= Val.toInt? with
+    | some ns => some ((ns.zip t.strides).foldl (fun q (n, stv) => q + n * stv) 0)
+    | none => none
+
+def IProgram.wholeOf (ip : IProgram) (b : Nat) : List (Int × Int) :=
+  [(0, (ip.buffers[b]!.type.numel : Int))]
+
+/-- A read at the place `index` gives, or anywhere in the buffer. -/
+def IProgram.fpRead (ip : IProgram) (b : Nat) (q : Option Int) : List RAcc :=
+  match q with
+  | some q => [⟨b, .read, [(q, q + 1)]⟩]
+  | none => [⟨b, .read, ip.wholeOf b⟩]
+
+/-- A write at the place `index` gives; or anywhere in the buffer, and the others keep what they
+held (so they are read). -/
+def IProgram.fpWrite (ip : IProgram) (b : Nat) (q : Option Int) : List RAcc :=
+  match q with
+  | some q => [⟨b, .write, [(q, q + 1)]⟩]
+  | none => [⟨b, .write, ip.wholeOf b⟩, ⟨b, .read, ip.wholeOf b⟩]
+
+def IProgram.fpArith (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (st : FpSt)
+    (inner : OperationPtr) : FpSt :=
+  let ins := (inner.getOperands! ctx).toList.map fun o => (ip.fpValOf v st o).getD .undef
+  match ins.mapM toRuntime? with
+  | some rs =>
+    match evalArith ctx inner rs.toArray with
+    | .ok results => { st with vals := insertResults st.vals inner results.size fun i => results[i]?.map .rv }
+    | .error _ => st
+  | none => st
+
+/-- The place an `affine.load` / `affine.store` addresses, as known before running. -/
+def IProgram.fpAffineIndex (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (st : FpSt)
+    (inner : OperationPtr) (b first : Nat) : Option Int :=
+  let operands := inner.getOperands! ctx
+  match (operands.extract first operands.size).toList.mapM (fun o => ip.fpValOf v st o >>= Val.toInt?) with
+  | none => none
+  | some ns =>
+    match affineIndices ctx inner ns with
+    | .error _ => none
+    | .ok idx =>
+      let t := ip.buffers[b]!.type
+      if idx.length != t.shape.length then none
+      else some ((idx.zip t.strides).foldl (fun q (n, stv) => q + n * stv) 0)
+
+/-- One op of event `v`'s body: what it reads and writes, as far as is known before running
+(`footprintsR`), and what is then known after it. -/
+def IProgram.opFootprint (ctx : IRContext OpCode) (ip : IProgram) (v : Nat)
+    (bpos : Std.HashMap ValuePtr (Nat × Array Int)) (st : FpSt) (inner : OperationPtr) :
+    FpSt × List RAcc :=
+  let c := ip.ctxs[v]!
+  let iname := opName ctx inner
+  let operands := inner.getOperands! ctx
+  let bufOf := ip.fpBufOf v st
+  match opKind ctx bpos inner with
+  | .alloc =>
+    match c.allocBufs[inner]? with
+    | some b => ({ st with localBuf := st.localBuf.insert (.opResult ⟨inner, 0⟩) b }, [])
+    | none => (st, [])
+  | .view =>
+    let st := match operands[0]? >>= bufOf with
+      | some b => { st with localBuf := st.localBuf.insert (.opResult ⟨inner, 0⟩) b }
+      | none => st
+    -- `memref.reshape` reads its shape operand.
+    let acc := if iname == "memref.reshape" then
+        match operands[1]? >>= ip.fpBufOf v st with
+        | some b => [⟨b, .read, ip.wholeOf b⟩]
+        | none => []
+      else []
+    (st, acc)
+  | .dealloc =>
+    -- D17: it writes the whole buffer; and reads it, as it leaves the contents as they were.
+    match operands[0]? >>= bufOf with
+    | some b => (st, ip.fpWrite b none)
+    | none => (st, [])
+  | .load =>
+    match operands[0]? >>= bufOf with
+    | some b => (st, ip.fpRead b (ip.fpIndex v st b (operands.extract 1 operands.size).toList))
+    | none => (st, [])
+  | .store =>
+    match operands[1]? >>= bufOf with
+    | some b => (st, ip.fpWrite b (ip.fpIndex v st b (operands.extract 2 operands.size).toList))
+    | none => (st, [])
+  | .affineLoad =>
+    match operands[0]? >>= bufOf with
+    | some b => (st, ip.fpRead b (ip.fpAffineIndex ctx v st inner b 1))
+    | none => (st, [])
+  | .affineStore =>
+    match operands[1]? >>= bufOf with
+    | some b => (st, ip.fpWrite b (ip.fpAffineIndex ctx v st inner b 2))
+    | none => (st, [])
+  | .arith => (ip.fpArith ctx v st inner, [])
+  | .affineApply => (st, [])
+  | .copyLike =>
+    let acc := match copyLike ctx inner with
+      | some (sv, dv) =>
+        let (a, pa) := bpos[sv]!
+        let (b, pb) := bpos[dv]!
+        [⟨a, .read, runsOf pa.toList⟩, ⟨b, .write, runsOf pb.toList⟩]
+      | none => []
+    -- The buffer of `bufferization.to_tensor`'s result: as `execCopyLike` has it.
+    let st := if iname == "bufferization.to_tensor" then
+        match copyLike ctx inner with
+        | some (_, dv) => { st with localBuf := st.localBuf.insert (.opResult ⟨inner, 0⟩) bpos[dv]!.1 }
+        | none => st
+      else st
+    (st, acc)
+  | .elementwise =>
+    -- D22b: the elements of its operands, read; those of what it writes, written.
+    let unread := unreadOutputs ctx inner
+    let reads := (operands.filter (fun o => isMemRefType (o.getType! ctx) && !unread.contains o)).toList.map
+      fun o => let (b, ps) := bpos[o]!; (⟨b, .read, runsOf ps.toList⟩ : RAcc)
+    let writes := (writtenOperands ctx inner).toList.filterMap fun o =>
+      (bpos[o]?).map fun (b, ps) => (⟨b, .write, runsOf ps.toList⟩ : RAcc)
+    (st, reads ++ writes)
+  | .other =>
+    let unread := unreadOutputs ctx inner
+    let reads := (((memrefOperands ctx inner).filter (!unread.contains ·)).filterMap bufOf).toList.map
+      fun b => (⟨b, .read, ip.wholeOf b⟩ : RAcc)
+    let writes := (writtenBuffers ctx inner bufOf).toList.map fun b => (⟨b, .write, ip.wholeOf b⟩ : RAcc)
+    (st, reads ++ writes)
+
+/-- The value of a value from outside event `v`'s body, known before running. -/
+def IProgram.envVal (ip : IProgram) (v : Nat) (o : ValuePtr) : Option Val :=
+  ip.ctxs[v]!.env[o]? >>= fun | .val x => some x | _ => none
+
+/-- What DMA `v` reads and writes, from what is known before running, and problems in it. Known
+patterns (whole views included): the streams themselves. Otherwise its buffers as far as they are
+known; an access whose elements are not known is the whole buffer (D23), and a destination
+written only in part is read as well, as its other elements keep what they held. -/
+def IProgram.dmaFootprint (ip : IProgram) (v : Nat) : List RAcc × List String :=
+  let whole (b : Nat) : List (Int × Int) := [(0, (ip.buffers[b]!.type.numel : Int))]
+  match ip.staticDma v with
+  | some (sb, stream, db, dpos) => ([⟨sb, .read, runsOf (stream.filterMap id)⟩, ⟨db, .write, runsOf dpos⟩], [])
+  | none =>
+    let info := ip.dmas[v]!
+    match ip.envBuf v info.src.memref, ip.envBuf v info.dst.memref with
+    | some sb, some db =>
+      let st := ip.buffers[sb]!.type
+      let dt := ip.buffers[db]!.type
+      match dmaKnown (ip.envVal v) info with
+      | none => ([⟨sb, .read, whole sb⟩, ⟨db, .write, whole db⟩, ⟨db, .read, whole db⟩], [])
+      | some e =>
+        match dmaPattern info st dt e with
+        | .error m => ([⟨sb, .read, whole sb⟩, ⟨db, .write, whole db⟩], [s!"invalid air.dma_memcpy_nd: {m}"])
+        | .ok (stream, dpos) =>
+          let reads := stream.filterMap id
+          let lenIssue := if stream.length != dpos.length then
+              [s!"invalid air.dma_memcpy_nd: the source stream has {stream.length} element(s) but the destination pattern {dpos.length} (D20)"]
+            else []
+          let rIssue := match checkBounds st ip.buffers[sb]!.name reads with
+            | .error m => [s!"air.dma_memcpy_nd reads out of bounds: {m}"]
+            | .ok _ => []
+          let wIssue := match checkBounds dt ip.buffers[db]!.name dpos with
+            | .error m => [s!"air.dma_memcpy_nd writes out of bounds: {m}"]
+            | .ok _ => []
+          ([⟨sb, .read, runsOf reads⟩, ⟨db, .write, runsOf dpos⟩], lenIssue ++ rIssue ++ wIssue)
+    | _, _ => ([], [])
+
+/-- What event `v` (`e`) reads and writes, from what is known before running, and problems in it. -/
+def IProgram.eventFootprint (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (e : Event) :
+    List RAcc × List String :=
+  match e.kind with
+  | .dma | .dmaBlocking => ip.dmaFootprint v
+  | .execute | .syncOp =>
+    ((e.body.foldl (fun (st, acc) inner =>
+      let (st, a) := ip.opFootprint ctx v (ip.bodyPositions ctx v) st inner
+      (st, acc ++ a)) (({} : FpSt), ([] : List RAcc))).2, [])
+  | _ => ([], [])
+
 /-- What each event reads and writes, from what is known before running: constants, host
 arithmetic (loop induction variables included), the scalar arguments given. An access whose
 elements are not known is the whole buffer (D23). Also returns problems inside single DMAs. -/
 def IProgram.footprintsR (ctx : IRContext OpCode) (ip : IProgram) :
-    Array (List RAcc) × Array EventIssue := Id.run do
-  let whole (b : Nat) : List (Int × Int) := [(0, (ip.buffers[b]!.type.numel : Int))]
-  let staticOf (h : HVal) : Option Val := match h with | .val v => some v | _ => none
-  let bufOfH (h : HVal) : Option Nat := match h with
-    | .val (.buf b) => some b
-    | .result e i => ip.resultBufs[(e, i)]?
-    | _ => none
-  let mut fps := #[]
-  let mut issues := #[]
-  for e in ip.prog.events, v in [0:ip.prog.events.size] do
-    let c := ip.ctxs[v]!
-    let mut acc : List RAcc := []
-    match e.kind with
-    | .dma | .dmaBlocking =>
-      -- Known patterns (whole views included): the streams themselves.
-      if let some (sb, stream, db, dpos) := ip.staticDma v then
-        fps := fps.push [⟨sb, .read, runsOf (stream.filterMap id)⟩, ⟨db, .write, runsOf dpos⟩]
-        continue
-      let info := ip.dmas[v]!
-      let some sb := c.env[info.src.memref]? >>= bufOfH | fps := fps.push acc; continue
-      let some db := c.env[info.dst.memref]? >>= bufOfH | fps := fps.push acc; continue
-      let st := ip.buffers[sb]!.type
-      let dt := ip.buffers[db]!.type
-      let entries (xs : Array (Int ⊕ ValuePtr)) : Option (Array Int) :=
-        xs.mapM fun | .inl n => some n | .inr vp => c.env[vp]? >>= staticOf >>= Val.toInt?
-      let known := do
-        pure (← entries info.src.offsets, ← entries info.src.sizes, ← entries info.src.strides,
-              ← entries info.dst.offsets, ← entries info.dst.sizes, ← entries info.dst.strides)
-      match known with
-      | none => acc := [⟨sb, .read, whole sb⟩, ⟨db, .write, whole db⟩]
-      | some (so, sz, ss, dO, dz, ds) =>
-        match (do
-            let sdims ← sidePositions st so sz ss
-            let ddims ← sidePositions dt dO dz ds
-            let stream ← srcStream sdims info.padBefore info.padAfter
-            pure (stream, positions ddims) : Except String _) with
-        | .error m =>
-          issues := issues.push ⟨v, s!"invalid air.dma_memcpy_nd: {m}"⟩
-          acc := [⟨sb, .read, whole sb⟩, ⟨db, .write, whole db⟩]
-        | .ok (stream, dpos) =>
-          if stream.length != dpos.length then
-            issues := issues.push ⟨v, s!"invalid air.dma_memcpy_nd: the source stream has {stream.length} element(s) but the destination pattern {dpos.length} (D20)"⟩
-          let reads := stream.filterMap id
-          acc := [⟨sb, .read, runsOf reads⟩, ⟨db, .write, runsOf dpos⟩]
-          if let .error m := checkBounds st ip.buffers[sb]!.name reads then
-            issues := issues.push ⟨v, s!"air.dma_memcpy_nd reads out of bounds: {m}"⟩
-          if let .error m := checkBounds dt ip.buffers[db]!.name dpos then
-            issues := issues.push ⟨v, s!"air.dma_memcpy_nd writes out of bounds: {m}"⟩
-    | .execute | .syncOp =>
-      let bpos := ip.bodyPositions ctx v
-      let mut vals : Std.HashMap ValuePtr Val := {}
-      let mut localBuf : Std.HashMap ValuePtr Nat := {}
-      for inner in e.body do
-        let iname := opName ctx inner
-        let operands := inner.getOperands! ctx
-        let bufOf (o : ValuePtr) : Option Nat := localBuf[o]? <|> (c.env[o]? >>= bufOfH)
-        let valOf (o : ValuePtr) : Option Val := vals[o]? <|> (c.env[o]? >>= staticOf)
-        let index (b : Nat) (idx : Array ValuePtr) : Option Int := do
-          let t := ip.buffers[b]!.type
-          if idx.size != t.shape.length then none
-          let mut q : Int := 0
-          for i in idx, stv in t.strides do
-            let n ← valOf i >>= Val.toInt?
-            q := q + n * stv
-          return q
-        if iname.startsWith "arith." then
-          let ins := operands.toList.map fun o => (valOf o).getD .undef
-          if let some rs := ins.mapM toRuntime? then
-            if let .ok results := evalArith ctx inner rs.toArray then
-              for r in results, i in [0:results.size] do
-                vals := vals.insert (.opResult ⟨inner, i⟩) (.rv r)
-        else if iname == "memref.alloc" then
-          if let some b := c.allocBufs[inner]? then localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) b
-        else if viewOps.contains iname then
-          if let some b := operands[0]? >>= bufOf then localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) b
-          -- `memref.reshape` reads its shape operand.
-          if iname == "memref.reshape" then
-            if let some b := operands[1]? >>= bufOf then acc := acc ++ [⟨b, .read, whole b⟩]
-        else if iname == "memref.dealloc" then
-          if let some b := operands[0]? >>= bufOf then acc := acc ++ [⟨b, .write, whole b⟩]
-        else if iname == "memref.load" then
-          if let some b := operands[0]? >>= bufOf then
-            acc := acc ++ [⟨b, .read, match index b (operands.extract 1 operands.size) with
-              | some q => [(q, q + 1)] | none => whole b⟩]
-        else if iname == "memref.store" then
-          if let some b := operands[1]? >>= bufOf then
-            acc := acc ++ [⟨b, .write, match index b (operands.extract 2 operands.size) with
-              | some q => [(q, q + 1)] | none => whole b⟩]
-        else if iname == "affine.load" || iname == "affine.store" then
-          let isLoad := iname == "affine.load"
-          if let some b := operands[if isLoad then 0 else 1]? >>= bufOf then
-            let q : Option Int := do
-              let ns ← (operands.extract (if isLoad then 1 else 2) operands.size).toList.mapM
-                fun o => valOf o >>= Val.toInt?
-              let idx ← (affineIndices ctx inner ns).toOption
-              let t := ip.buffers[b]!.type
-              if idx.length != t.shape.length then none
-              let mut q : Int := 0
-              for n in idx, stv in t.strides do
-                q := q + n * stv
-              return q
-            acc := acc ++ [⟨b, if isLoad then .read else .write, match q with
-              | some q => [(q, q + 1)] | none => whole b⟩]
-        else if (copyLike ctx inner).any fun (sv, dv) => bpos.contains sv && bpos.contains dv then
-          if let some (sv, dv) := copyLike ctx inner then
-            let (a, pa) := bpos[sv]!
-            let (b, pb) := bpos[dv]!
-            acc := acc ++ [⟨a, .read, runsOf pa.toList⟩, ⟨b, .write, runsOf pb.toList⟩]
-          if iname == "bufferization.to_tensor" then
-            if let some b := c.allocBufs[inner]? then localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) b
-        else if elementwiseOp iname &&
-            (operands.filter (fun o => isMemRefType (o.getType! ctx))).all bpos.contains then
-          -- D22b: the elements of its operands, read; those of what it writes, written.
-          let unread := unreadOutputs ctx inner
-          for o in operands.filter (fun o => isMemRefType (o.getType! ctx) && !unread.contains o) do
-            let (b, ps) := bpos[o]!
-            acc := acc ++ [⟨b, .read, runsOf ps.toList⟩]
-          for o in writtenOperands ctx inner do
-            if let some (b, ps) := bpos[o]? then acc := acc ++ [⟨b, .write, runsOf ps.toList⟩]
-        else
-          let unread := unreadOutputs ctx inner
-          for b in ((memrefOperands ctx inner).filter (!unread.contains ·)).filterMap bufOf do
-            acc := acc ++ [⟨b, .read, whole b⟩]
-          for b in writtenBuffers ctx inner bufOf do
-            acc := acc ++ [⟨b, .write, whole b⟩]
-    | _ => pure ()
-    fps := fps.push acc
-  return (fps, issues)
+    Array (List RAcc) × Array EventIssue :=
+  let n := ip.prog.events.size
+  let rs := (List.range n).map fun v => ip.eventFootprint ctx v ip.prog.events[v]!
+  (rs.toArray.map (·.1), ((List.range n).zip rs).toArray.flatMap fun (v, r) => r.2.toArray.map (⟨v, ·⟩))
 
 /-- The footprints as positions (`footprintsR`'s ranges listed). -/
 def IProgram.footprints (ctx : IRContext OpCode) (ip : IProgram) :

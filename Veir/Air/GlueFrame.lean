@@ -23,8 +23,8 @@ extraction's own code (`IProgram.fireLabel`), label by label, for the footprints
   on what its footprint reads, as does the value.
 - `LabelFramed`, `Chan.LFramed` for one label on the states the extraction runs, holds for
   `start`, `push`, `read`, `pull`, `xfer`, and the finish of a DMA split into streams, a put, a
-  get and an issue. The finish of any other event (`IProgram.finish`: an `air.execute` or
-  synchronous op body, a DMA kept whole) is not covered yet.
+  get and an issue. The finish of an `air.execute` or synchronous op body, and of a DMA kept
+  whole, are in `GlueExec.lean`.
 -/
 
 /-- Two states agree at a location, as the footprints name the state: a slot of an element in
@@ -395,6 +395,7 @@ structure LabelFramed (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysi
     ∀ x, Chan.lwritesBR (ip.labelRFp ca cm r0) l x = false →
       LState.AgreeAt ip s (ip.fireLabel ctx ca cm s l) x
   inputs : ∀ s s' : LState, s.m.fault = none → s'.m.fault = none → s.m.freed = s'.m.freed →
+    s.m.lenient = s'.m.lenient →
     (∀ x, Chan.lreadsBR (ip.labelRFp ca cm r0) l x = true → LState.AgreeAt ip s s' x) →
     (ip.fireLabel ctx ca cm s l).m.fault = (ip.fireLabel ctx ca cm s' l).m.fault ∧
     (ip.fireLabel ctx ca cm s l).m.freed = (ip.fireLabel ctx ca cm s' l).m.freed ∧
@@ -416,7 +417,7 @@ theorem labelFramed_of_id {ctx : IRContext OpCode} {ip : IProgram} {ca : ChanAna
     (hw : ∀ x, Chan.lwritesBR (ip.labelRFp ca cm r0) l x = false) :
     LabelFramed ctx ip ca cm r0 l where
   outside s _ _ x _ := by rw [hid]; exact LState.agreeAt_refl ip s x
-  inputs s s' hf hf' hfr _ := by
+  inputs s s' hf hf' hfr _ _ := by
     rw [hid, hid]
     exact ⟨by rw [hf, hf'], hfr, fun _ x hx => by simp [hw x] at hx⟩
 
@@ -535,7 +536,7 @@ theorem labelFramed_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
       · split
         · exact fun _ => ⟨fun _ => rfl, rfl⟩
         · rfl
-  inputs s s' hf hf' hfr ha := by
+  inputs s s' hf hf' hfr _ ha := by
     rw [fireLabel_read ctx ip ca cm s k hf, fireLabel_read ctx ip ca cm s' k hf',
       readElem_congr ip ca cm r0 s s' k hfr hbuf ha]
     cases ip.readElem cm s' k with
@@ -692,7 +693,7 @@ theorem labelFramed_pull (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
         · split
           · intro _; exact ⟨fun _ => rfl, rfl⟩
           · simp [Std.HashMap.getElem?_insert, hne']
-  inputs s s' hf hf' hfr ha := by
+  inputs s s' hf hf' hfr _ ha := by
     obtain ⟨hslot, hdst⟩ := pull_reads ha
     rw [fireLabel_pull ctx ip ca cm s k i hf, fireLabel_pull ctx ip ca cm s' k i hf',
       dstPos_congr ip cm s s' k i hfr hdst, hslot]
@@ -844,7 +845,7 @@ theorem labelFramed_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
       · split
         · intro _; exact ⟨fun _ => rfl, rfl⟩
         · rw [foldl_insert_getElem?]; simp [hnot]
-  inputs s s' hf hf' hfr ha := by
+  inputs s s' hf hf' hfr _ ha := by
     obtain ⟨hslot, hall⟩ := xfer_reads ha
     rw [fireLabel_xfer ctx ip ca cm s k hf, fireLabel_xfer ctx ip ca cm s' k hf',
       mapM_congr_except (fun i hi => dstPos_congr ip cm s s' k i hfr (hall i (List.mem_range.mp hi))),
@@ -986,7 +987,7 @@ theorem labelFramed_finish_of_id {ctx : IRContext OpCode} {ip : IProgram} {ca : 
     (hex : ∀ a ∈ finishExtra ip ca cm r0 v, a.kind ≠ .write) :
     LabelFramed ctx ip ca cm r0 (.finish v) where
   outside s hf _ x _ := by rw [hid s hf]; exact LState.agreeAt_refl ip s x
-  inputs s s' hf hf' hfr ha := by
+  inputs s s' hf hf' hfr _ ha := by
     rw [hid s hf, hid s' hf']
     refine ⟨by rw [hf, hf'], hfr, fun _ x hx => ?_⟩
     rcases finish_writes hx with rfl | ⟨a, ha', hk, _⟩
@@ -1066,7 +1067,7 @@ theorem labelFramed_finish_get (ctx : IRContext OpCode) (ip : IProgram) (ca : Ch
         · split
           · intro _; exact ⟨fun _ => rfl, rfl⟩
           · rw [foldl_insert_getElem?]; simp [hnot]
-    inputs := fun s s' hf hf' hfr ha => by
+    inputs := fun s s' hf hf' hfr _ ha => by
       rw [hfire s hf, hfire s' hf', hfr]
       split
       · exact ⟨rfl, by simpa using hfr, fun h => by simp at h⟩
@@ -1141,7 +1142,7 @@ theorem labelFramed_finish_issue (ctx : IRContext OpCode) (ip : IProgram) (ca : 
                 intro hv; apply hne; simp only [Prod.mk.injEq]; exact ⟨h2, by omega⟩
               simp [this]
             · rfl
-      inputs := fun s s' hf hf' hfr ha => by
+      inputs := fun s s' hf hf' hfr _ ha => by
         -- The offset is the same on both.
         have hval : ip.ctxs[v]!.env[ov]? >>= s.m.resolve >>= Val.toInt? =
             ip.ctxs[v]!.env[ov]? >>= s'.m.resolve >>= Val.toInt? := by

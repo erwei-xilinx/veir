@@ -12,6 +12,7 @@ import Veir.Air.ArgSplit
 -- Proofs no command uses: imported so that every build checks them.
 import Veir.Air.GlueFacts
 import Veir.Air.GlueFrame
+import Veir.Air.GlueExec
 import Veir.Air.Schedule
 
 /-! # `air-veir`: AIR async programs in VeIR
@@ -840,6 +841,24 @@ def cmdFraming (args : Args) (file : String) : IO Bool := do
       clean := false
       IO.println s!"@{name}: {issues.length} effect(s) outside their footprints"
       for l in issues.take 20 do IO.println l
+    -- What the proofs of an execute's and a whole DMA's finish assume (`labelFramed_finish_execute'`,
+    -- `labelFramed_finish_wholeDma'`).
+    let mut unmet : List String := []
+    for e in ip.prog.events, v in [0:ip.prog.events.size] do
+      let real := realBufs ip (fps0[v]?.getD [])
+      let deps := ip.depsOk v
+      match e.kind with
+      | .execute | .syncOp =>
+        if !(deps && ip.bodyOk ctx.raw v e && real) then
+          unmet := unmet ++ [s!"  {eventAt v}: deps {deps}, body {ip.bodyOk ctx.raw v e}, buffers {real}"]
+      | .dma | .dmaBlocking =>
+        if (ip.staticDma v).isNone && !(deps && real) then
+          unmet := unmet ++ [s!"  {eventAt v}: deps {deps}, buffers {real}"]
+      | _ => pure ()
+    if !unmet.isEmpty then
+      clean := false
+      IO.println s!"@{name}: {unmet.length} finish(es) the proofs do not cover"
+      for l in unmet.take 20 do IO.println l
   return clean
 
 /-- C6 phase 2: one complete run's host memory. For a program `races` finds race-free and

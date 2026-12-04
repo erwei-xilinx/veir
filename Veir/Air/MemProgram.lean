@@ -257,16 +257,24 @@ def decodeDma (ctx : IRContext OpCode) (op : OperationPtr) : Except String DmaIn
   if padBefore.size != padAfter.size then throw "air.dma_memcpy_nd: pad_before and pad_after differ in rank"
   return { dst, src, padBefore, padAfter }
 
-/-- The memref values an op touches: its memref operands and, inside its regions, those defined
-outside it. -/
-partial def memrefOperands (ctx : IRContext OpCode) (op : OperationPtr) : Array ValuePtr := Id.run do
-  let mut out := (op.getOperands! ctx).filter fun v => isMemRefType (v.getType! ctx)
+/-- The memref operands of the ops inside `op`'s regions, at any depth, in order. -/
+partial def nestedMemrefs (ctx : IRContext OpCode) (op : OperationPtr) : Array ValuePtr := Id.run do
+  let mut out := #[]
   for r in [0:op.getNumRegions! ctx] do
     let some b := (op.getRegion! ctx r).getFirstBlock! ctx | continue
     for inner in blockOps ctx b do
-      for v in memrefOperands ctx inner do
-        if !out.contains v then out := out.push v
+      out := out ++ (inner.getOperands! ctx).filter (fun v => isMemRefType (v.getType! ctx))
+      out := out ++ nestedMemrefs ctx inner
   return out
+
+/-- Appends each value not already there, in order. -/
+def pushNew (out : Array ValuePtr) (vs : Array ValuePtr) : Array ValuePtr :=
+  vs.foldl (fun out v => if out.contains v then out else out.push v) out
+
+/-- The memref values an op touches: its memref operands, then those of the ops inside its
+regions, each once. -/
+def memrefOperands (ctx : IRContext OpCode) (op : OperationPtr) : Array ValuePtr :=
+  pushNew ((op.getOperands! ctx).filter fun v => isMemRefType (v.getType! ctx)) (nestedMemrefs ctx op)
 
 /-! ### Running -/
 
@@ -321,11 +329,12 @@ def srcStream (dims : List Dim) (pb pa : Array Int) : Except String (List (Optio
   if pb.size != dims.length then throw "padding rank differs from the source pattern's"
   return streamFrom 0 (dims.zip ((pb.toList.map Int.toNat).zip (pa.toList.map Int.toNat)))
 
-def checkBounds (t : MemRefType) (name : String) (ps : List Int) : Except String Unit := do
-  for p in ps do
-    if !t.inBounds p then
-      throw (if t.unranked then s!"position {p} is before the start of {name} (a bare pointer, D63)"
-        else s!"position {p} is outside {name} ({t.numel} elements)")
+def checkBounds (t : MemRefType) (name : String) (ps : List Int) : Except String Unit :=
+  match ps.find? (!t.inBounds ·) with
+  | some p =>
+    .error (if t.unranked then s!"position {p} is before the start of {name} (a bare pointer, D63)"
+      else s!"position {p} is outside {name} ({t.numel} elements)")
+  | none => .ok ()
 
 /-! ### Footprints -/
 

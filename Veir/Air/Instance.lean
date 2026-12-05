@@ -49,6 +49,8 @@ structure EventCtx where
   path : List Int := []
   /-- The `air.launch` instance it belongs to: the launch's start event, and the instance. -/
   launchInst : Option (Nat × List Int) := none
+  /-- The `air.segment` instance it belongs to, likewise (D76). -/
+  segInst : Option (Nat × List Int) := none
 deriving Inhabited
 
 /-- An `air.channel` declaration. -/
@@ -170,6 +172,8 @@ structure IState where
   moduleOps : Array OperationPtr := #[]
   /-- The launch instance being walked. -/
   launchInst : Option (Nat × List Int) := none
+  /-- The segment instance being walked. -/
+  segInst : Option (Nat × List Int) := none
   /-- The `air.rank` instance being walked: its start event, the length of the path before its
   point, its point and its sizes (D49). -/
   rankInst : Option (Nat × Nat × List Int × List Int) := none
@@ -446,7 +450,7 @@ def pushEvent (e : Event) (c : EventCtx) : IM Nat := do
   -- A blocking event waits for the blocking events before it, so later events need only wait for
   -- the last one: the same order, with a linear number of edges.
   set { st with events := st.events.push { e with implicitDeps := st.blocking },
-                ctxs := st.ctxs.push { c with launchInst := st.launchInst },
+                ctxs := st.ctxs.push { c with launchInst := st.launchInst, segInst := st.segInst },
                 evFrames := st.evFrames.push st.frames,
                 blocking := if blocking then [id] else st.blocking }
   return id
@@ -1434,6 +1438,7 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       blocking := [start],
       cut := false,
       launchInst := if name == "air.launch" then some (start, pt) else st.launchInst,
+      segInst := if name == "air.segment" then some (start, pt) else st.segInst,
       rankInst := if isRank then some (start, path.length, pt, sizes) else st.rankInst }
     let first := (← get).events.size
     let mut env' : Std.HashMap ValuePtr HVal := {}
@@ -1455,6 +1460,7 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray
   modify fun st => { st with blocking := outer.blocking, launchInst := outer.launchInst,
+                              segInst := outer.segInst,
                               rankInst := outer.rankInst, cut := outer.cut }
   let blocking := op.getNumResults! ctx = 0
   let endEv : Event := { op := op, kind := if blocking then .scopeEndBlocking else .scopeEnd,

@@ -592,6 +592,22 @@ def cmdTemplate (args : Args) (file : String) : IO Unit := do
       if let some (v, w, σ) := LoopTemplate.firstFailure T then
         IO.println s!"  first failure: t{v}, t{w}, region {σ.map fun ((L, o) : Nat × Ordering) => (L, repr o)}"
 
+/-- `(events a and b)` in an extraction message, with each event described as race reports
+describe it. -/
+def describeEventPair (eventAt : Nat → String) (msg : String) : String :=
+  match msg.splitOn "(events " with
+  | [pre, rest] =>
+    match rest.splitOn ")" with
+    | inner :: post =>
+      match inner.splitOn " and " with
+      | [a, b] =>
+        match a.toNat?, b.toNat? with
+        | some x, some y => pre ++ "(" ++ eventAt x ++ " and " ++ eventAt y ++ ")" ++ ")".intercalate post
+        | _, _ => msg
+      | _ => msg
+    | [] => msg
+  | _ => msg
+
 /-- `races` on one function with the scalar arguments `scalars`; `name` is how its lines start.
 Whether it is clean (no race, deadlock or error). -/
 def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name : String)
@@ -618,7 +634,7 @@ def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name
     | .ok ca => pure ca
     | .error e => throw (IO.userError s!"@{name}: {e}")
   -- D33 and D37 come from the extraction; the rest from the proven channel model.
-  chanLines := chanLines ++ ca.errors.map (s!"  error: " ++ ·)
+  chanLines := chanLines ++ ca.errors.map (s!"  error: " ++ describeEventPair eventAt ·)
   -- Offsets from scalar arguments not given: the whole buffer (D23).
   let unknownOffsets := ca.endpoints.toList.any fun (_, ep) =>
     ep.dynShift.any fun (h, _) => match h with | .val _ => true | _ => false

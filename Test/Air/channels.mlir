@@ -15,7 +15,7 @@
 // RACES-LABEL: @stream_split:
 // RACES-NEXT:  no deadlock
 // RACES-LABEL: @order_race:
-// RACES-NEXT:  error: channel order race (D33): two puts on @C[] (events 0 and 1) with no token path between them
+// RACES-NEXT:  error: channel order race (D33): two puts on @C[] (event 0 (air.channel.put) and event 1 (air.channel.put)) with no token path between them
 // RACES-LABEL: @broadcast:
 // RACES-NEXT:  no deadlock (proven, Chan.checkH_true)
 // D29: a broadcast element reaches every destination at once, so with one destination missing the

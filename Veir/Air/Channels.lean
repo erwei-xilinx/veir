@@ -71,7 +71,8 @@ structure Endpoint where
   /-- D54: the `air.channel.issue` whose run-time offset (in elements) is added to every position
   when it runs; `none` if the positions are those above. -/
   shiftBy : Option Nat := none
-  /-- D56: the `air.launch` instance it belongs to; each has its own streams. -/
+  /-- D56, D76: the `air.launch` instance it belongs to, or its `air.segment` instance when every
+  endpoint of its channel is inside a segment; each has its own streams. -/
   inst : Option (Nat × List Int) := none
   /-- D23: offsets computed by events, read when the transfer runs: each value times its stride
   is added to every position. -/
@@ -245,6 +246,13 @@ def IProgram.analyzeChannels (ip : IProgram) : Except String ChanAnalysis := do
   let mut eps : Std.HashMap Nat Endpoint := {}
   for v in [0:n] do
     if let some ep ← ip.endpoint v issueOf[v]? then eps := eps.insert v ep
+  -- D76: a channel whose endpoints are all inside segments has its own streams in each segment
+  -- instance.
+  let segOf (v : Nat) := ip.ctxs[v]!.segInst
+  let inSegments : Std.HashMap String Bool :=
+    eps.fold (fun m v ep => m.insert ep.chan (m.getD ep.chan true && (segOf v).isSome)) {}
+  eps := eps.fold (fun m v ep =>
+    if inSegments.getD ep.chan false then m.insert v { ep with inst := segOf v } else m) eps
   let mut errors : List String := []
   -- D33: one subchannel, one direction, one launch instance (D56): totally ordered by tokens.
   let list := (List.range n).filterMap fun v => eps[v]?

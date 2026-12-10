@@ -93,6 +93,159 @@ theorem threadsConcurrent_prefix {a b c : List (Bool × Nat × List Int)} (hbc :
         simp only [hxy]
         exact h
 
+/-! ### Pattern ranges -/
+
+/-- Every range is well formed. -/
+def ValidRuns (rs : List (Int × Int)) : Prop := ∀ r ∈ rs, r.1 ≤ r.2
+
+theorem inR_cons {x : Int} {r : Int × Int} {rs : List (Int × Int)} :
+    InR x (r :: rs) ↔ (r.1 ≤ x ∧ x < r.2) ∨ InR x rs := by
+  simp [InR]
+
+theorem inR_append {x : Int} {as bs : List (Int × Int)} : InR x (as ++ bs) ↔ InR x as ∨ InR x bs := by
+  simp only [InR, List.mem_append]
+  constructor
+  · rintro ⟨r, hr | hr, h⟩
+    · exact .inl ⟨r, hr, h⟩
+    · exact .inr ⟨r, hr, h⟩
+  · rintro (⟨r, hr, h⟩ | ⟨r, hr, h⟩)
+    · exact ⟨r, .inl hr, h⟩
+    · exact ⟨r, .inr hr, h⟩
+
+theorem inR_reverse {x : Int} {rs : List (Int × Int)} : InR x rs.reverse ↔ InR x rs := by
+  simp [InR]
+
+/-- One step of `joinRuns`: the positions are those of the ranges before and the new one. -/
+theorem joinStep_inR {x : Int} (acc : List (Int × Int)) (hacc : ValidRuns acc) (lo hi : Int)
+    (hv : lo ≤ hi) :
+    (InR x (joinStep acc (lo, hi)) ↔ InR x acc ∨ (lo ≤ x ∧ x < hi)) ∧
+      ValidRuns (joinStep acc (lo, hi)) := by
+  match acc with
+  | [] =>
+    refine ⟨by simp [joinStep, InR], ?_⟩
+    intro r hr; simp [joinStep] at hr; subst hr; exact hv
+  | (l, h) :: rest =>
+    have hlh : l ≤ h := hacc (l, h) List.mem_cons_self
+    by_cases he : lo = h
+    · subst he
+      simp only [joinStep, beq_self_eq_true, ↓reduceIte]
+      refine ⟨?_, ?_⟩
+      · rw [inR_cons, inR_cons]
+        constructor
+        · rintro (⟨h1, h2⟩ | h)
+          · by_cases hx : x < lo
+            · exact .inl (.inl ⟨h1, hx⟩)
+            · exact .inr ⟨by omega, h2⟩
+          · exact .inl (.inr h)
+        · rintro ((⟨h1, h2⟩ | h) | ⟨h1, h2⟩)
+          · exact .inl ⟨h1, by simp only at *; omega⟩
+          · exact .inr h
+          · exact .inl ⟨by simp only at *; omega, h2⟩
+      · intro r hr
+        rcases List.mem_cons.mp hr with rfl | hr
+        · simp only; omega
+        · exact hacc r (List.mem_cons_of_mem _ hr)
+    · have : (lo == h) = false := by simpa using he
+      simp only [joinStep, this, Bool.false_eq_true, ↓reduceIte]
+      refine ⟨?_, ?_⟩
+      · rw [inR_cons (rs := (l, h) :: rest)]
+        constructor
+        · rintro (h | h)
+          · exact .inr h
+          · exact .inl h
+        · rintro (h | h)
+          · exact .inr h
+          · exact .inl h
+      · intro r hr
+        rcases List.mem_cons.mp hr with rfl | hr
+        · exact hv
+        · exact hacc r hr
+
+theorem joinFold_inR {x : Int} : ∀ (rs acc : List (Int × Int)), ValidRuns acc → ValidRuns rs →
+    (InR x (rs.foldl joinStep acc) ↔ InR x acc ∨ InR x rs)
+  | [], acc, _, _ => by simp [InR]
+  | (lo, hi) :: rs, acc, hacc, hrs => by
+    have hv : lo ≤ hi := hrs (lo, hi) List.mem_cons_self
+    have hrs' : ValidRuns rs := fun r hr => hrs r (List.mem_cons_of_mem _ hr)
+    obtain ⟨hstep, hval⟩ := joinStep_inR (x := x) acc hacc lo hi hv
+    rw [List.foldl_cons, joinFold_inR rs _ hval hrs', hstep, inR_cons]
+    constructor
+    · rintro ((h | h) | h)
+      · exact .inl h
+      · exact .inr (.inl h)
+      · exact .inr (.inr h)
+    · rintro (h | h | h)
+      · exact .inl (.inl h)
+      · exact .inl (.inr h)
+      · exact .inr h
+
+/-- **`joinRuns` keeps the positions.** -/
+theorem inR_joinRuns {x : Int} {rs : List (Int × Int)} (hv : ValidRuns rs) :
+    InR x (joinRuns rs) ↔ InR x rs := by
+  unfold joinRuns
+  rw [inR_reverse, joinFold_inR rs [] (by intro r hr; simp at hr) hv]
+  simp [InR]
+
+theorem dimRuns_valid : ∀ (base : Int) (ds : List Dim), ValidRuns (dimRuns base ds)
+  | base, [] => by intro r hr; simp [dimRuns] at hr; subst hr; simp only; omega
+  | base, [d] => by
+    intro r hr
+    simp only [dimRuns] at hr
+    split at hr
+    · split at hr
+      · simp at hr
+      · simp at hr; subst hr; simp only; omega
+    · obtain ⟨k, -, rfl⟩ := List.mem_map.mp hr; simp only; omega
+  | base, d :: e :: ds => by
+    intro r hr
+    simp only [dimRuns] at hr
+    obtain ⟨k, -, hk⟩ := List.mem_flatMap.mp hr
+    exact dimRuns_valid _ (e :: ds) r hk
+
+/-- **`dimRuns` touches exactly the positions of the pattern.** -/
+theorem inR_dimRuns {x : Int} : ∀ (base : Int) (ds : List Dim),
+    InR x (dimRuns base ds) ↔ x ∈ positionsFrom base ds
+  | base, [] => by simp [dimRuns, positionsFrom, InR]; omega
+  | base, [d] => by
+    simp only [dimRuns, positionsFrom, List.mem_flatMap, List.mem_range, List.mem_singleton]
+    split
+    · rename_i hs
+      have hs1 : d.stride = 1 := by simpa using hs
+      split
+      · rename_i hz
+        have : d.size = 0 := by simpa using hz
+        simp [InR, this]
+      · rename_i hz
+        have : d.size ≠ 0 := by simpa using hz
+        simp only [InR, List.mem_singleton, exists_eq_left, hs1, Int.mul_one]
+        constructor
+        · rintro ⟨h1, h2⟩
+          exact ⟨(x - base - d.offset).toNat, by omega, by omega⟩
+        · rintro ⟨k, hk, rfl⟩
+          omega
+    · simp only [InR, List.mem_map]
+      constructor
+      · rintro ⟨r, ⟨k, hk, rfl⟩, h1, h2⟩
+        exact ⟨k, List.mem_range.mp hk, by simp only at *; omega⟩
+      · rintro ⟨k, hk, rfl⟩
+        exact ⟨_, ⟨k, List.mem_range.mpr hk, rfl⟩, by simp only; omega, by simp only; omega⟩
+  | base, d :: e :: ds => by
+    simp only [dimRuns]
+    rw [positionsFrom]
+    simp only [List.mem_flatMap, List.mem_range]
+    constructor
+    · rintro ⟨r, hr, h⟩
+      obtain ⟨k, hk, hrk⟩ := List.mem_flatMap.mp hr
+      exact ⟨k, List.mem_range.mp hk, (inR_dimRuns _ (e :: ds)).mp ⟨r, hrk, h⟩⟩
+    · rintro ⟨k, hk, hx⟩
+      obtain ⟨r, hr, h⟩ := (inR_dimRuns _ (e :: ds)).mpr hx
+      exact ⟨r, List.mem_flatMap.mpr ⟨k, List.mem_range.mpr hk, hr⟩, h⟩
+
+/-- The ranges `shapeAccess` gives for a pattern are its positions. -/
+theorem inR_joinRuns_dimRuns {x : Int} (base : Int) (ds : List Dim) :
+    InR x (joinRuns (dimRuns base ds)) ↔ x ∈ positionsFrom base ds := by
+  rw [inR_joinRuns (dimRuns_valid base ds), inR_dimRuns]
+
 /-! ### The scans -/
 
 section scan
@@ -509,6 +662,18 @@ theorem edges_reach (inp : DeriveInput) (ok : inp.Ok) (g : DepGraph) :
         exact ⟨huw, ok.cover u w v hc hu (ok.slotEnds u w k hs hws), .inr (.inr ⟨k, hws, hs⟩)⟩
       exact (ih w hwv (Nat.lt_trans hwv hv) u hfull).trans (edge w hwe)
 
+/-- When no pair is ordered, the derivation gives no edge. -/
+theorem edges_nil (inp : DeriveInput) (h : ∀ u v, inp.ord u v = false) (v : Nat) :
+    inp.edges v = [] := by
+  apply List.eq_nil_iff_forall_not_mem.mpr
+  intro u hu
+  rcases (mem_edges inp v u).mp hu with ⟨-, -, ho⟩ | ⟨a, -, hs⟩ | ⟨k, -, hs⟩
+  · simp [h] at ho
+  · obtain ⟨_, _, _, _, ho⟩ := scanMem_sub _ _ _ _ a _ _ _ u hs
+    simp [h] at ho
+  · obtain ⟨_, ho⟩ := scanSlot_sub _ _ _ u hs
+    simp [h] at ho
+
 /-- **The reduction keeps the rule's order**: added to any graph, the derivation's edges reach
 exactly what the rule's every edge reaches. -/
 theorem reach_edges_iff (inp : DeriveInput) (ok : inp.Ok) (g : DepGraph) (u v : Nat) :
@@ -541,11 +706,25 @@ end DeriveInput
 
 /-! ### For a program -/
 
-theorem endsOf_isSome {a b : Option Endpoint} (h : endsOf a b = true) : b.isSome = true := by
+theorem endsOf_isSome {a b : Option EpShape} (h : endsOf a b = true) : b.isSome = true := by
   cases a <;> cases b <;> simp_all [endsOf]
 
-theorem endsOf_same_dir {a b : Endpoint} (h : a.isPut = b.isPut) : endsOf (some a) (some b) = false := by
+theorem endsOf_same_dir {a b : EpShape} (h : a.isPut = b.isPut) : endsOf (some a) (some b) = false := by
   simp [endsOf, h]
+
+/-- With nothing written without `async` and no hierarchy op without it, no event is either. -/
+theorem IProgram.quiet (ctx : IRContext OpCode) (ip : IProgram)
+    (h : (List.range (max ip.prog.events.size ip.ctxs.size)).any
+      (fun v => ip.derivedEv v || !(ip.syncScopesOf ctx v).isEmpty) = false) (w : Nat) :
+    ip.derivedEv w = false ∧ ip.syncScopesOf ctx w = [] := by
+  by_cases hw : w < max ip.prog.events.size ip.ctxs.size
+  · have := List.any_eq_false.mp h w (List.mem_range.mpr hw)
+    simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff, not_or,
+      Bool.not_eq_true] at this
+    exact ⟨this.1, by simpa using this.2⟩
+  · have he : ip.prog.events[w]? = none := Array.getElem?_eq_none (by omega)
+    have hc : ip.ctxs[w]? = none := Array.getElem?_eq_none (by omega)
+    simp [IProgram.derivedEv, IProgram.syncScopesOf, IProgram.threadOf, he, hc]
 
 /-- The program meets what the reduction needs. -/
 theorem IProgram.deriveInput_ok (ctx : IRContext OpCode) (ip : IProgram) :
@@ -557,8 +736,7 @@ theorem IProgram.deriveInput_ok (ctx : IRContext OpCode) (ip : IProgram) :
     simp only [IProgram.deriveInput, Bool.and_eq_true, Bool.not_eq_true',
       Bool.or_eq_true] at hc hu he ⊢
     refine ⟨⟨.inl (.inr hc.1), he⟩, ?_⟩
-    cases h : threadsConcurrent ((ip.ctxs[u]?.map (·.thread)).getD [])
-        ((ip.ctxs[w]?.map (·.thread)).getD [])
+    cases h : threadsConcurrent (ip.threadOf u) (ip.threadOf w)
     · rfl
     · exact absurd (threadsConcurrent_prefix (List.isPrefixOf_iff_prefix.mp hc.2) h) (by simp [hu.2])
   · intro u w k hu hw
@@ -568,16 +746,32 @@ theorem IProgram.deriveInput_ok (ctx : IRContext OpCode) (ip : IProgram) :
     rw [ha, hb]
     apply endsOf_same_dir
     cases hpa : a.isPut <;> cases hpb : b.isPut <;> simp [hpa, hpb] at hk ⊢ <;> omega
+  · intro h u v
+    have hu := IProgram.quiet ctx ip h u
+    have hv := IProgram.quiet ctx ip h v
+    simp only [IProgram.deriveInput, hu.1, hv.1, hu.2, hv.2]
+    simp
 
 /-- `deriveOrder`'s graph is the program's with `edges` added. -/
 theorem IProgram.deriveOrder_graph (ctx : IRContext OpCode) (ip : IProgram) :
     (ip.deriveOrder ctx).prog.graph = ip.prog.graph.addEdges (ip.deriveInput ctx).edges := by
-  simp only [IProgram.deriveOrder, Program.graph, DepGraph.addEdges, DepGraph.mk.injEq]
-  apply Array.ext
-  · simp
-  · intro i h1 h2
-    simp only [Array.size_map, Array.size_mapIdx] at h1
-    simp [DeriveInput.allEdges_getElem _ h1]
+  by_cases hact : (ip.deriveInput ctx).active = true
+  · simp only [IProgram.deriveOrder, hact, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      Program.graph, DepGraph.addEdges, DepGraph.mk.injEq]
+    apply Array.ext
+    · simp
+    · intro i h1 h2
+      simp only [Array.size_map, Array.size_mapIdx] at h1
+      simp [DeriveInput.allEdges_getElem _ h1]
+  · -- Nothing is derived, and the rule gives no edge either.
+    have hf : (ip.deriveInput ctx).active = false := by simpa using hact
+    have hnil := DeriveInput.edges_nil _ ((IProgram.deriveInput_ok ctx ip).inactive hf)
+    simp only [IProgram.deriveOrder, hf, Bool.not_false, ↓reduceIte, Program.graph,
+      DepGraph.addEdges, DepGraph.mk.injEq]
+    apply Array.ext
+    · simp
+    · intro i h1 h2
+      simp [hnil]
 
 /-- **D77's order**: `deriveOrder` orders exactly what the program's own edges and every edge of
 the rule (`DeriveInput.fullEdge`) order together. -/

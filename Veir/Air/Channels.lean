@@ -89,9 +89,29 @@ structure ChanAnalysis where
   /-- D54: the `air.channel.issue` that starts each transfer tagged `air.device_issue`. -/
   issueOf : Std.HashMap Nat Nat := {}
 
-/-- The endpoint of a channel event, from what is known before running. -/
-def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
-    Except String (Option Endpoint) := do
+/-- A channel event's pattern before its positions are listed: a whole view's positions, or
+dimensions, padding and a shift (`IProgram.endpoint` lists them). -/
+structure EpShape where
+  isPut : Bool
+  sync : Bool
+  chan : String
+  slot : List Int
+  feeds : List (List Int)
+  buf : Nat
+  /-- A whole view: its elements' positions in the buffer. -/
+  view : Option (Array Int) := none
+  dims : List Dim := []
+  padBefore : Array Int := #[]
+  padAfter : Array Int := #[]
+  /-- D54: an offset the issue gives before running, added to every position. -/
+  shift : Int := 0
+  shiftBy : Option Nat := none
+  inst : Option (Nat × List Int) := none
+  dynShift : List (HVal × Int) := []
+
+/-- The pattern of a channel event, from what is known before running. -/
+def IProgram.endpointShape (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
+    Except String (Option EpShape) := do
   let some info := ip.chans[v]? | return none
   let c := ip.ctxs[v]!
   let e := ip.prog.events[v]!
@@ -101,6 +121,8 @@ def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
     | .val (.buf b) => some b
     | .result e i => ip.resultBufs[(e, i)]?
     | _ => none
+  let sync := e.kind == .putBlocking || e.kind == .getBlocking
+  let feeds ← if info.isPut then feedSlots decl info.indices info.dest else pure [info.indices]
   -- A whole view: its elements, where they lie in the buffer (`IProgram.viewPos`).
   let whole := info.side.offsets.isEmpty && info.side.sizes.isEmpty && info.side.strides.isEmpty
   let viewP : Option (Nat × Array Int) := match c.env[info.side.memref]? with
@@ -108,15 +130,8 @@ def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
     | _ => none
   if let some (vb, P) := viewP then
     if issue.isSome then throw s!"{what}: an air.channel.issue on a view is not supported"
-    let sync := e.kind == .putBlocking || e.kind == .getBlocking
-    if info.isPut then
-      return some { event := v, isPut := true, sync, chan := info.chan, slot := info.indices,
-                    feeds := ← feedSlots decl info.indices info.dest, stream := P.toList.map some,
-                    buf := vb, inst := c.launchInst }
-    else
-      return some { event := v, isPut := false, sync, chan := info.chan, slot := info.indices,
-                    feeds := [info.indices], dst := P.toList.map (·, false), buf := vb,
-                    inst := c.launchInst }
+    return some { isPut := info.isPut, sync, chan := info.chan, slot := info.indices, feeds,
+                  buf := vb, view := some P, inst := c.launchInst }
   let some buf := c.env[info.side.memref]? >>= bufOfH | throw s!"{what}: unknown buffer"
   let t := ip.buffers[buf]!.type
   let entries (xs : Array (Int ⊕ ValuePtr)) : Except String (Array Int) :=
@@ -171,23 +186,38 @@ def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
       | some (.result _ _) => shiftBy := some i
       | _ => throw s!"{what}: the offset air.channel.issue gives is not a value"
   let dims ← sidePositions t offs sizes strides0
-  let sync := e.kind == .putBlocking || e.kind == .getBlocking
-  if info.isPut then
-    let stream := (← srcStream dims info.padBefore info.padAfter).map (·.map (· + shift))
-    if shiftBy.isNone && dynShift.isEmpty then checkBounds t ip.buffers[buf]!.name (stream.filterMap id)
-    return some { event := v, isPut := true, sync, chan := info.chan, slot := info.indices,
-                  feeds := ← feedSlots decl info.indices info.dest, stream, buf, shiftBy,
-                  inst := c.launchInst, dynShift }
+  return some { isPut := info.isPut, sync, chan := info.chan, slot := info.indices, feeds, buf,
+                dims, padBefore := info.padBefore, padAfter := info.padAfter, shift, shiftBy,
+                inst := c.launchInst, dynShift }
+
+/-- The endpoint of a channel event, from what is known before running: its pattern's positions
+listed. -/
+def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
+    Except String (Option Endpoint) := do
+  let some sh ← ip.endpointShape v issue | return none
+  let base : Endpoint := { event := v, isPut := sh.isPut, sync := sh.sync, chan := sh.chan,
+                           slot := sh.slot, feeds := sh.feeds, buf := sh.buf, shiftBy := sh.shiftBy,
+                           inst := sh.inst, dynShift := sh.dynShift }
+  if let some P := sh.view then
+    return some (if sh.isPut then { base with stream := P.toList.map some }
+                 else { base with dst := P.toList.map (·, false) })
+  let t := ip.buffers[sh.buf]!.type
+  let what := s!"event {v}{pathStr ip.ctxs[v]!.path} (@{sh.chan})"
+  if sh.isPut then
+    let stream := (← srcStream sh.dims sh.padBefore sh.padAfter).map (·.map (· + sh.shift))
+    if sh.shiftBy.isNone && sh.dynShift.isEmpty then
+      checkBounds t ip.buffers[sh.buf]!.name (stream.filterMap id)
+    return some { base with stream }
   else
     let dst0 :=
-      if info.padBefore.isEmpty then (positions dims).map (·, false)
-      else paddedDst 0 (dims.zip ((info.padBefore.toList.map Int.toNat).zip (info.padAfter.toList.map Int.toNat)))
-    let dst := dst0.map fun (q, pad) => (q + shift, pad)
-    if !info.padBefore.isEmpty && info.padBefore.size != dims.length then
+      if sh.padBefore.isEmpty then (positions sh.dims).map (·, false)
+      else paddedDst 0 (sh.dims.zip ((sh.padBefore.toList.map Int.toNat).zip (sh.padAfter.toList.map Int.toNat)))
+    let dst := dst0.map fun (q, pad) => (q + sh.shift, pad)
+    if !sh.padBefore.isEmpty && sh.padBefore.size != sh.dims.length then
       throw s!"{what}: padding rank differs from the pattern's"
-    if shiftBy.isNone && dynShift.isEmpty then checkBounds t ip.buffers[buf]!.name (dst.map (·.1))
-    return some { event := v, isPut := false, sync, chan := info.chan, slot := info.indices,
-                  feeds := [info.indices], dst, buf, shiftBy, inst := c.launchInst, dynShift }
+    if sh.shiftBy.isNone && sh.dynShift.isEmpty then
+      checkBounds t ip.buffers[sh.buf]!.name (dst.map (·.1))
+    return some { base with dst }
 
 /-- D63: a bare pointer's extent is how far its accesses reach: one past the largest position an
 access known before running touches, and at least 1. An access whose positions are not known

@@ -69,6 +69,8 @@ structure DeriveInput where
   isEnd : Nat → Bool
   /-- Whether two events are the two ends of a transfer. -/
   ends : Nat → Nat → Bool
+  /-- `false` when no pair is ordered (`ord` is always `false`): nothing to derive. -/
+  active : Bool := true
 
 /-- The earlier events touching what access `a` touches that it must follow, from `L` (earlier
 accesses to its buffer, newest first). A write by a covering event orders everything earlier that
@@ -153,64 +155,111 @@ structure Ok (inp : DeriveInput) : Prop where
   cover : ∀ u w v, inp.covers w v = true → inp.ord u v = true → inp.ends u w = false →
     inp.ord u w = true
   slotEnds : ∀ u w k, inp.slot u = some k → inp.slot w = some k → inp.ends u w = false
+  inactive : inp.active = false → ∀ u v, inp.ord u v = false
 
 end DeriveInput
 
-/-- What a channel event touches, for D77: the positions its pattern names, or its whole buffer
-when they are only known when it runs (an offset an event computes, or an `air.channel.issue`). -/
-def IProgram.endpointAccess (ip : IProgram) (v : Nat) (ep : Endpoint) : RAcc :=
-  let whole := ep.shiftBy.isSome || !ep.dynShift.isEmpty ||
+/-- The ranges a pattern touches from `base`, in traversal order, a row of the innermost
+dimension at stride 1 as one range. -/
+def dimRuns (base : Int) : List Dim → List (Int × Int)
+  | [] => [(base, base + 1)]
+  | [d] =>
+    if d.stride == 1 then
+      if d.size == 0 then [] else [(base + d.offset, base + d.offset + d.size)]
+    else (List.range d.size).map fun (k : Nat) => let p := base + (d.offset + k) * d.stride; (p, p + 1)
+  | d :: ds => (List.range d.size).flatMap fun (k : Nat) => dimRuns (base + (d.offset + k) * d.stride) ds
+
+/-- One range after the ones before it (newest first), joined to the newest if it follows it. -/
+def joinStep : List (Int × Int) → Int × Int → List (Int × Int)
+  | (l, h) :: rest, (lo, hi) => if lo == h then (l, hi) :: rest else (lo, hi) :: (l, h) :: rest
+  | [], (lo, hi) => [(lo, hi)]
+
+/-- Ranges that follow each other joined. -/
+def joinRuns (rs : List (Int × Int)) : List (Int × Int) := (rs.foldl joinStep []).reverse
+
+/-- What a channel event touches, for D77: the positions its pattern names (a get's padding
+included, which it writes zeros to, D31), or its whole buffer when they are only known when it runs
+(an offset an event computes, or an `air.channel.issue`). -/
+def IProgram.shapeAccess (ip : IProgram) (v : Nat) (sh : EpShape) : RAcc :=
+  let whole := sh.shiftBy.isSome || !sh.dynShift.isEmpty ||
     ((ip.chans[v]?).bind (·.issueId)).isSome
   let ranges :=
-    if whole then [(0, (ip.buffers[ep.buf]!.type.numel : Int))]
-    else if ep.isPut then runsOf (ep.stream.filterMap id)
-    else runsOf ((ep.dst.filter (!·.2)).map (·.1))
-  { buf := ep.buf, kind := if ep.isPut then .read else .write, ranges }
+    if whole then [(0, (ip.buffers[sh.buf]!.type.numel : Int))]
+    else match sh.view with
+      | some P => runsOf P.toList
+      | none =>
+        -- A get's padding widens each dimension it pads (`paddedDst`).
+        let dims := if sh.isPut || sh.padBefore.isEmpty then sh.dims
+          else (sh.dims.zip (sh.padBefore.toList.zip sh.padAfter.toList)).map fun (d, b, a) =>
+            { d with size := d.size + b.toNat + a.toNat }
+        joinRuns ((dimRuns 0 dims).map fun (lo, hi) => (lo + sh.shift, hi + sh.shift))
+  { buf := sh.buf, kind := if sh.isPut then .read else .write, ranges }
 
 /-- Whether two endpoints are the two ends of a transfer: a put and a get of a slot it feeds. -/
-def endsOf : Option Endpoint → Option Endpoint → Bool
+def endsOf : Option EpShape → Option EpShape → Bool
   | some a, some b =>
     a.chan == b.chan && a.isPut != b.isPut &&
       (if a.isPut then a.feeds.contains b.slot else b.feeds.contains a.slot)
   | _, _ => false
 
+/-- The concurrent instances an event belongs to (`EventCtx.thread`). -/
+def IProgram.threadOf (ip : IProgram) (v : Nat) : List (Bool × Nat × List Int) :=
+  (ip.ctxs[v]?.map (·.thread)).getD []
+
+/-- Whether an event is written without `async` (D77). -/
+def IProgram.derivedEv (ip : IProgram) (v : Nat) : Bool :=
+  (ip.prog.events[v]?.map (·.kind.derived)).getD false
+
+/-- The hierarchy ops without `async` around an event, by their start events. -/
+def IProgram.syncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) : List Nat :=
+  (ip.threadOf v).filterMap fun (loop, s, _) =>
+    if !loop && (ip.prog.events[s]?.map (·.op.getNumResults! ctx == 0)).getD false then some s
+    else none
+
 /-- What D77 derives from, for a program. -/
 def IProgram.deriveInput (ctx : IRContext OpCode) (ip : IProgram) : DeriveInput :=
   let events := ip.prog.events
   let n := events.size
-  let fps := (ip.footprintsR ctx).1
-  let eps : Array (Option Endpoint) :=
-    (Array.range n).map fun v => match ip.endpoint v with
+  -- Computed only when there is something to derive (`active`).
+  let fps : Thunk (Array (List RAcc)) := Thunk.mk fun _ => (ip.footprintsR ctx).1
+  let epsT : Thunk (Array (Option EpShape)) := Thunk.mk fun _ =>
+    (Array.range n).map fun v => match ip.endpointShape v with
       | .ok (some ep) => some ep
       | _ => none
-  let thread (v : Nat) := (ip.ctxs[v]?.map (·.thread)).getD []
-  -- The hierarchy ops without `async` around an event, by their start events.
-  let syncScopes (v : Nat) : List Nat := (thread v).filterMap fun (loop, s, _) =>
-    if !loop && (events[s]?.map (·.op.getNumResults! ctx == 0)).getD false then some s else none
-  let derived (v : Nat) := (events[v]?.map (·.kind.derived)).getD false
+  let thread := ip.threadOf
+  let syncScopes := ip.syncScopesOf ctx
+  let derived := ip.derivedEv
   -- Subchannels numbered in order of first use; twice that, plus one for a put.
-  let slotNo : Std.HashMap (String × List Int) Nat := eps.foldl (init := {}) fun m e =>
-    match e with
+  let slotNo : Thunk (Std.HashMap (String × List Int) Nat) := Thunk.mk fun _ =>
+    epsT.get.foldl (init := {}) fun m e => match e with
     | some ep => if m.contains (ep.chan, ep.slot) then m else m.insert (ep.chan, ep.slot) m.size
     | none => m
-  { accs := fun v => (fps[v]?.getD []) ++ (match eps[v]?.join with
-      | some ep => [ip.endpointAccess v ep]
+  -- What each event touches, computed once: `accs` is called for each event more than once.
+  let accArr : Thunk (Array (List RAcc)) := Thunk.mk fun _ => (Array.range n).map fun v =>
+    (fps.get[v]?.getD []) ++ (match epsT.get[v]?.join with
+      | some ep => [ip.shapeAccess v ep]
       | none => [])
-    slot := fun v => eps[v]?.join.bind fun ep =>
-      slotNo[(ep.chan, ep.slot)]?.map fun k => 2 * k + if ep.isPut then 1 else 0
+  { accs := fun v => accArr.get[v]?.getD []
+    slot := fun v => epsT.get[v]?.join.bind fun ep =>
+      slotNo.get[(ep.chan, ep.slot)]?.map fun k => 2 * k + if ep.isPut then 1 else 0
     vals := fun v => ((events[v]?.map (·.dataDeps)).getD [] ++
       ((ip.offsetReads[v]?.getD []).map (·.1))).filter derived
     -- One of them written without `async`: itself, or a hierarchy op around one and not the other.
     ord := fun u v => (derived u || derived v || syncScopes u != syncScopes v) &&
-      !endsOf eps[u]?.join eps[v]?.join && !threadsConcurrent (thread u) (thread v)
+      !endsOf epsT.get[u]?.join epsT.get[v]?.join && !threadsConcurrent (thread u) (thread v)
     covers := fun w v => derived w && (thread w).isPrefixOf (thread v)
-    isEnd := fun v => eps[v]?.join.isSome
-    ends := fun u v => endsOf eps[u]?.join eps[v]?.join }
+    isEnd := fun v => epsT.get[v]?.join.isSome
+    ends := fun u v => endsOf epsT.get[u]?.join epsT.get[v]?.join
+    -- Past both arrays an event is neither written without `async` nor inside a hierarchy op.
+    active := (List.range (max n ip.ctxs.size)).any fun v => derived v || !(syncScopes v).isEmpty }
 
 /-- D77: each event's dependencies, with the edges derived for the ops written without `async`
 (`DeriveInput.reach_edges_iff`: the same order as the rule's every edge). -/
 def IProgram.deriveOrder (ctx : IRContext OpCode) (ip : IProgram) : IProgram :=
-  let added := (ip.deriveInput ctx).allEdges ip.prog.events.size
+  let inp := ip.deriveInput ctx
+  -- Only async ops, and no hierarchy op without `async`: nothing to derive.
+  if !inp.active then ip else
+  let added := inp.allEdges ip.prog.events.size
   let events := ip.prog.events.mapIdx fun v e => { e with implicitDeps := e.implicitDeps ++ added[v]! }
   { ip with prog := { ip.prog with events } }
 

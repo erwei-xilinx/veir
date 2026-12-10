@@ -51,6 +51,10 @@ structure EventCtx where
   launchInst : Option (Nat × List Int) := none
   /-- The `air.segment` instance it belongs to, likewise (D76). -/
   segInst : Option (Nat × List Int) := none
+  /-- The concurrent instances it belongs to, outermost first: a hierarchy instance (`false`, its
+  start event, its point) or a parallel loop iteration (`true`, the loop's number, its point).
+  Two events are in program order unless they part at two instances of one op (D77). -/
+  thread : List (Bool × Nat × List Int) := []
 deriving Inhabited
 
 /-- An `air.channel` declaration. -/
@@ -174,6 +178,8 @@ structure IState where
   launchInst : Option (Nat × List Int) := none
   /-- The segment instance being walked. -/
   segInst : Option (Nat × List Int) := none
+  /-- The concurrent instances being walked (`EventCtx.thread`). -/
+  thread : List (Bool × Nat × List Int) := []
   /-- The `air.rank` instance being walked: its start event, the length of the path before its
   point, its point and its sizes (D49). -/
   rankInst : Option (Nat × Nat × List Int × List Int) := none
@@ -444,13 +450,14 @@ def pushEvent (e : Event) (c : EventCtx) : IM Nat := do
   if st.events.size ≥ maxEvents then
     throw s!"more than {maxEvents} event instances; the program is too large to instantiate"
   let id := st.events.size
-  let blocking := e.kind == .waitAllBlocking || e.kind == .dmaBlocking ||
-    e.kind == .putBlocking || e.kind == .getBlocking || e.kind == .scopeEndBlocking ||
-    e.kind == .syncOp || e.kind == .issueBlocking || e.kind == .decide
+  -- D77: ops without `async` other than `air.wait_all` (and a hierarchy op's end) do not block;
+  -- `deriveOrder` orders them by what they touch.
+  let blocking := e.kind == .waitAllBlocking || e.kind == .decide
   -- A blocking event waits for the blocking events before it, so later events need only wait for
   -- the last one: the same order, with a linear number of edges.
   set { st with events := st.events.push { e with implicitDeps := st.blocking },
-                ctxs := st.ctxs.push { c with launchInst := st.launchInst, segInst := st.segInst },
+                ctxs := st.ctxs.push { c with launchInst := st.launchInst, segInst := st.segInst,
+                                              thread := st.thread },
                 evFrames := st.evFrames.push st.frames,
                 blocking := if blocking then [id] else st.blocking }
   return id
@@ -1436,6 +1443,7 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   for pt in iterationPoints sizes do
     modify fun st => { st with
       blocking := [start],
+      thread := outer.thread ++ [(false, start, pt)],
       cut := false,
       launchInst := if name == "air.launch" then some (start, pt) else st.launchInst,
       segInst := if name == "air.segment" then some (start, pt) else st.segInst,
@@ -1460,7 +1468,7 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray
   modify fun st => { st with blocking := outer.blocking, launchInst := outer.launchInst,
-                              segInst := outer.segInst,
+                              segInst := outer.segInst, thread := outer.thread,
                               rankInst := outer.rankInst, cut := outer.cut }
   let blocking := op.getNumResults! ctx = 0
   let endEv : Event := { op := op, kind := if blocking then .scopeEndBlocking else .scopeEnd,
@@ -1596,6 +1604,8 @@ partial def parallelIterations (ctx : IRContext OpCode) (op : OperationPtr) (wha
     dims.foldr (init := [[]]) fun (lb, st, t, _) acc =>
       (List.range t).flatMap fun (k : Nat) => acc.map fun rest => (lb + (k : Int) * st, k) :: rest
   let outer := (← get).blocking
+  let outerT := (← get).thread
+  let loopNo := (← get).loops
   let outerF := ((← get).frames, (← get).symPos)
   let mut after : List Nat := []
   let mut out : List (List HVal) := []
@@ -1604,12 +1614,13 @@ partial def parallelIterations (ctx : IRContext OpCode) (op : OperationPtr) (wha
     let fr := (dims.zip pt).filterMap fun ((_, _, _, sym), (_, k)) => sym.map (·, k)
     let pos := dims.zipIdx.filterMap fun ((_, _, _, sym), d) => sym.map fun _ => path.length + d
     iterFrames := iterFrames ++ [(outerF.1 ++ fr, outerF.2 ++ pos)]
-    modify fun st => { st with blocking := outer, frames := outerF.1 ++ fr, symPos := outerF.2 ++ pos }
+    modify fun st => { st with blocking := outer, frames := outerF.1 ++ fr, symPos := outerF.2 ++ pos,
+                               thread := outerT ++ [(true, loopNo, pt.map (·.1))] }
     let mut env' := env
     for a in args, iv in pt do
       env' := env'.insert a (.val (intVal ctx a iv.1))
     env' ← walkOps ctx ops.pop env' (path ++ pt.map (·.1))
-    modify fun st => { st with frames := outerF.1, symPos := outerF.2 }
+    modify fun st => { st with frames := outerF.1, symPos := outerF.2, thread := outerT }
     if (← get).cut then return none
     for b in (← get).blocking do
       if !after.contains b then after := after ++ [b]

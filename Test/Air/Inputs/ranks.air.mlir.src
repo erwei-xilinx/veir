@@ -61,6 +61,26 @@ module {
   }
 
   // air.custom: async, waited for by the DMA after it. No race.
+  // The signal written with tokens: the put waits for the write, the read for the get (D77: ops
+  // without `async` are ordered only by what they touch, and the flag touches nothing they do).
+  func.func @signalled_read_tokens(%out: memref<4xi32>, %in: memref<4xi32>) {
+    %c2 = arith.constant 2 : index
+    air.rank (%r) in (%sr=%c2) args(%o=%out, %i=%in) : memref<4xi32>, memref<4xi32> {
+      %k0 = arith.constant 0 : index
+      %sym = memref.alloc() {air.symmetric} : memref<4xi32>
+      %flag = memref.alloc() : memref<1xi32>
+      %is0 = arith.cmpi eq, %r, %k0 : index
+      scf.if %is0 {
+        %w = air.dma_memcpy_nd async (%sym[] [] [], %i[] [] []) : (memref<4xi32>, memref<4xi32>)
+        %p = air.channel.put async [%w] @Sig[] (%flag[] [] []) : (memref<1xi32>)
+      } else {
+        %g = air.channel.get async @Sig[] (%flag[] [] []) : (memref<1xi32>)
+        %d = air.dma_memcpy_nd async [%g] (%o[] [] [], %sym[] [] []) {src_rank = 0 : i64} : (memref<4xi32>, memref<4xi32>)
+      }
+    }
+    return
+  }
+
   func.func @custom_ordered(%a: memref<4xi32>, %b: memref<4xi32>) {
     %t = air.custom @kernel async operands (%a) : memref<4xi32>
     %d = air.dma_memcpy_nd async [%t] (%b[] [] [], %a[] [] []) : (memref<4xi32>, memref<4xi32>)

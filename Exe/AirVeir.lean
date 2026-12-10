@@ -238,7 +238,7 @@ def extractOrThrow (ctx : IRContext OpCode) (func : OperationPtr) (scalars : Lis
     IO IProgram := do
   match instantiate ctx func scalars with
   | .ok ip =>
-    let ip := ip.sizeBarePointers ctx
+    let ip := (ip.sizeBarePointers ctx).deriveOrder ctx
     unless ip.prog.graph.forwardB do
       throw (IO.userError s!"@{funcName ctx func}: the event graph is not topologically numbered")
     unless ip.decides.isEmpty do
@@ -477,18 +477,12 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
     if !noPut.isEmpty then
       out := out ++ [s!"  note: {noPut.length} element(s) that gets wait for no put provides"]
     if !noGet.isEmpty then
-      out := out ++ [s!"  note: {noGet.length} element(s) of async puts no get takes (D34)"]
+      out := out ++ [s!"  note: {noGet.length} element(s) of puts no get takes (D34, D75)"]
   | some true =>
     let via := match cv.chunks with
       | some (n, m) => s!" [on {n} chunks of {m} elements: Chan.chunked_soundR]"
       | none => ""
     out := out ++ [s!"  no deadlock (proven, Chan.checkH_true): an execution completes, and every execution can (Chan.completes_from_anywhere){via}"]
-    -- Elements of sync puts that nothing gets stay in the buffer (D30): a fragment of a program.
-    let orphans := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with
-      | some e => e.src.isSome && e.buffered && e.dsts.any (·.isNone)
-      | none => false
-    if !orphans.isEmpty then
-      out := out ++ [s!"  note: {orphans.length} element(s) of sync puts are never got (buffered, D30)"]
     let arr := cv.trace.toArray
     let mut seen : Std.HashSet (Nat × Nat × String) := {}
     if !cv.raceFree && cv.witnesses.isEmpty then

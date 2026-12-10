@@ -2,6 +2,7 @@ module
 
 public import Veir.Air.ChanGlue
 public import Veir.Air.ChanDecide
+public import Veir.Air.Derive
 
 namespace Veir.Air
 
@@ -104,7 +105,7 @@ partial def instantiateRunning (ctx : IRContext OpCode) (func : OperationPtr) (s
     if round > maxRounds then
       throw s!"more than {maxRounds} rounds of run-time control flow (D59)"
     let ip ← instantiate ctx func scalars decisions sampleN zeroLoops keepShared
-    let ip := { ip.sizeBarePointers ctx with argData }
+    let ip := ({ ip.sizeBarePointers ctx with argData }).deriveOrder ctx
     if ip.decides.isEmpty && ip.offsets.isEmpty then return (ip, round, .none)
     let offsetsPending := ip.offsets.any (·.values.isNone)
     if !ip.complete || offsetsPending then

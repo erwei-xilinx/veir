@@ -204,11 +204,9 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         let c := endCursor gr gcs[j]! m
         gcs := gcs.set! j c
         dsts := dsts ++ [endAt? gr c m]
-      -- D51: point to point, buffered iff an end is sync. D53: a broadcast is buffered iff its
-      -- put is sync; from an async put it meets every get at once, as the hardware does.
-      let srcSync := (src.map (·.1.sync)).getD false
-      let dstSync := dsts.any fun d => (d.map fun (ep, _, _) => ep.sync).getD false
-      let buffered := if slots.length > 1 then srcSync else srcSync || dstSync
+      -- D77: every transfer is a rendezvous, its ends written with `async` or not; a broadcast
+      -- element meets every get at once (D29, D53).
+      let buffered := false
       let prev := if m == 0 then none else some (first + m - 1)
       elems := elems.push ⟨src.map (·.1.event), dsts.map fun d => d.map fun (ep, _, _) => ep.event, prev, buffered⟩
       srcOf := srcOf.push (src.map fun (ep, s, _) => (ep.event, m - s))

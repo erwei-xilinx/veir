@@ -7,19 +7,27 @@
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/refuse_translate_wrong_from.mlir 2>&1 | filecheck %s --check-prefix=FROM
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/refuse_src_rank_out_of_range.mlir 2>&1 | filecheck %s --check-prefix=RANGE
 
-// RACES-LABEL: @signalled_read: 6 event(s), 6 buffer(s), 0 race(s)
+// The signal written without `async` orders nothing: the flag touches nothing the DMAs do (D77).
+// RACES-LABEL: @signalled_read: 6 event(s), 6 buffer(s), 1 race(s)
 // RACES-NEXT:  no deadlock
+// RACES-NEXT:  race: RAW on host alloc (iteration [0]) (symmetric, rank 0)
 // RACES-LABEL: @unsignalled_read: 4 event(s), 4 buffer(s), 1 race(s)
 // RACES:       race: RAW on host alloc (iteration [0]) (symmetric, rank 0) element {{[0-9]+}} between the transfer of element {{[0-9]+}} of event 1 (iteration [0]) (air.dma_memcpy_nd) and the read of element {{[0-9]+}} of event 2 (iteration [1]) (air.dma_memcpy_nd)
-// RACES-LABEL: @translate_read: 6 event(s), 7 buffer(s), 0 race(s)
+// RACES-LABEL: @translate_read: 6 event(s), 7 buffer(s), 1 race(s)
+// With tokens, the signal orders rank 1's read after rank 0's write.
+// RACES-LABEL: @signalled_read_tokens: 6 event(s), 6 buffer(s), 0 race(s)
+// RACES-NEXT:  no deadlock
 // RACES-LABEL: @custom_ordered: 2 event(s), 2 buffer(s), 0 race(s)
 // RACES-LABEL: @custom_unordered: 2 event(s), 2 buffer(s), 1 race(s)
 
-// INTERP-LABEL: @signalled_read: %arg0 = [1000 : i32, 1001 : i32, 1002 : i32, 1003 : i32]
-// INTERP-NEXT:  race-free: every execution ends with this memory
+// INTERP-LABEL: @signalled_read:
+// INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently
 // INTERP-LABEL: @unsignalled_read:
 // INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently
-// INTERP-LABEL: @translate_read: %arg0 = [1000 : i32, 1001 : i32, 1002 : i32, 1003 : i32]
+// INTERP-LABEL: @translate_read:
+// INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently
+// INTERP-LABEL: @signalled_read_tokens: %arg0 = [1000 : i32, 1001 : i32, 1002 : i32, 1003 : i32]
+// INTERP-NEXT:  race-free: every execution ends with this memory
 // INTERP-LABEL: @custom_unordered:
 // INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently
 

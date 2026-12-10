@@ -78,6 +78,12 @@ inductive EventKind where
   | decide
 deriving DecidableEq, Repr, Inhabited
 
+/-- D77: an op written without `async` (other than `air.wait_all` and the decisions of D60) is not
+ordered by program order: its order with the events around it is derived from what they touch. -/
+def EventKind.derived : EventKind → Bool
+  | .dmaBlocking | .putBlocking | .getBlocking | .syncOp | .issueBlocking => true
+  | _ => false
+
 structure Event where
   op : OperationPtr
   kind : EventKind

@@ -3,6 +3,7 @@ import Veir.Air.Determinism
 import Veir.Air.Pattern
 import Veir.Air.Schedule
 import Veir.Air.ArgSplit
+import Veir.Air.DeriveProof
 
 /-! Tests for the AIR event-graph model.
 
@@ -253,3 +254,16 @@ info: 'Veir.Air.ArgSplit.combos_cover' depends on axioms: [propext, Classical.ch
 -/
 #guard_msgs in
 #print axioms ArgSplit.combos_cover
+
+/-! D77: the edges `deriveOrder` adds order what the rule's every edge orders. -/
+/--
+info: 'Veir.Air.IProgram.deriveOrder_reach_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms IProgram.deriveOrder_reach_iff
+
+/--
+info: 'Veir.Air.DeriveInput.reach_edges_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms DeriveInput.reach_edges_iff

@@ -226,6 +226,11 @@ structure IState where
   /-- D72: for each alloc asked about, the herds whose cores each get a copy of its buffer
   (`none`: the buffer is one the cores share). -/
   scratchOf : Std.HashMap OperationPtr (Option (List OperationPtr)) := {}
+  /-- D78: each core's copy of a scratch buffer, kept across the herds of one name (phases of
+  one herd): by the buffer, the herd's name, sizes and point, and the segment and launch
+  instances around it. -/
+  phaseCopies : Std.HashMap (Nat × String × List Int × List Int × Option (Nat × List Int) ×
+    Option (Nat × List Int)) Nat := {}
   /-- D72: allocs kept shared, because a copy was not shown to be written before it is read. -/
   keepShared : List OperationPtr := []
   /-- D72 is not applied: every buffer outside a herd is shared. -/
@@ -1401,6 +1406,10 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   if (findProp props "affinity").isSome || (findProp props "concurrency").isSome then
     throw s!"{what}: affinity/concurrency token lists are not implemented in AIR (D44)"
   let isRank := name == "air.rank"
+  let herdName : Option String := if name != "air.herd" then none else
+    match findProp props "sym_name" with
+    | some (.stringAttr nm) => some (String.fromUTF8! nm.value)
+    | _ => none
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
   if seg.size != (if isRank then 4 else 3) then throw s!"{what}: unexpected operand segments"
@@ -1458,12 +1467,21 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       match c with
       | some (b, alloc) =>
         let st ← get
-        let copy : Buffer := { name := s!"{st.buffers[b]!.name}, copy of core {pt}",
-                               type := st.buffers[b]!.type }
-        let nb := st.buffers.size
-        set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
-                      scratchCopies := st.scratchCopies.push (nb, alloc, op) }
-        env' := env'.insert a (.val (.buf nb))
+        -- D78: herds of one name are phases of one herd, on the same cores: a core keeps its
+        -- copy from one phase to the next.
+        let key := herdName.map fun hn => (b, hn, sizes, pt, st.segInst, st.launchInst)
+        match key.bind (st.phaseCopies[·]?) with
+        | some nb => env' := env'.insert a (.val (.buf nb))
+        | none =>
+          let copy : Buffer := { name := s!"{st.buffers[b]!.name}, copy of core {pt}",
+                                 type := st.buffers[b]!.type }
+          let nb := st.buffers.size
+          set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
+                        scratchCopies := st.scratchCopies.push (nb, alloc, op),
+                        phaseCopies := match key with
+                          | some k => st.phaseCopies.insert k nb
+                          | none => st.phaseCopies }
+          env' := env'.insert a (.val (.buf nb))
       | none => env' := env'.insert a h
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray

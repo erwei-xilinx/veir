@@ -24,7 +24,8 @@ other, the program deadlocks, and is not valid.
 
 Edges join the events themselves, inside hierarchy bodies too (not the hierarchy ops around them).
 A hierarchy op written without `async` makes each event inside it count as written without `async`
-for the events outside it.
+for the events outside it. An async hierarchy op is a boundary: order is derived only between
+events inside the same async hierarchy instances; across it, only tokens order.
 Events of two instances of one concurrent op (herd tiles, segment, launch and rank instances, the
 iterations of a parallel loop) are not in program order: a conflict between them stays a race.
 
@@ -216,6 +217,14 @@ def IProgram.syncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) : L
     if !loop && (ip.prog.events[s]?.map (·.op.getNumResults! ctx == 0)).getD false then some s
     else none
 
+/-- The async hierarchy instances around an event (D77): their start events and points. Order is
+derived only within one of them; across their boundary only tokens order. -/
+def IProgram.asyncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) :
+    List (Nat × List Int) :=
+  (ip.threadOf v).filterMap fun (loop, s, pt) =>
+    if !loop && (ip.prog.events[s]?.map (·.op.getNumResults! ctx != 0)).getD false then some (s, pt)
+    else none
+
 /-- What D77 derives from, for a program. -/
 def IProgram.deriveInput (ctx : IRContext OpCode) (ip : IProgram) : DeriveInput :=
   let events := ip.prog.events
@@ -246,8 +255,10 @@ def IProgram.deriveInput (ctx : IRContext OpCode) (ip : IProgram) : DeriveInput 
       ((ip.offsetReads[v]?.getD []).map (·.1))).filter derived
     -- One of them written without `async`: itself, or a hierarchy op around one and not the other.
     ord := fun u v => (derived u || derived v || syncScopes u != syncScopes v) &&
-      !endsOf epsT.get[u]?.join epsT.get[v]?.join && !threadsConcurrent (thread u) (thread v)
-    covers := fun w v => derived w && (thread w).isPrefixOf (thread v)
+      !endsOf epsT.get[u]?.join epsT.get[v]?.join && !threadsConcurrent (thread u) (thread v) &&
+      ip.asyncScopesOf ctx u == ip.asyncScopesOf ctx v
+    covers := fun w v => derived w && (thread w).isPrefixOf (thread v) &&
+      ip.asyncScopesOf ctx w == ip.asyncScopesOf ctx v
     isEnd := fun v => epsT.get[v]?.join.isSome
     ends := fun u v => endsOf epsT.get[u]?.join epsT.get[v]?.join
     -- Past both arrays an event is neither written without `async` nor inside a hierarchy op.

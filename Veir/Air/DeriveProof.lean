@@ -734,11 +734,13 @@ theorem IProgram.deriveInput_ok (ctx : IRContext OpCode) (ip : IProgram) :
     exact endsOf_isSome h
   · intro u w v hc hu he
     simp only [IProgram.deriveInput, Bool.and_eq_true, Bool.not_eq_true',
-      Bool.or_eq_true] at hc hu he ⊢
-    refine ⟨⟨.inl (.inr hc.1), he⟩, ?_⟩
+      Bool.or_eq_true, beq_iff_eq] at hc hu he ⊢
+    obtain ⟨⟨hd, hp⟩, hsw⟩ := hc
+    obtain ⟨⟨_, htc⟩, hsu⟩ := hu
+    refine ⟨⟨⟨.inl (.inr hd), he⟩, ?_⟩, hsu.trans hsw.symm⟩
     cases h : threadsConcurrent (ip.threadOf u) (ip.threadOf w)
     · rfl
-    · exact absurd (threadsConcurrent_prefix (List.isPrefixOf_iff_prefix.mp hc.2) h) (by simp [hu.2])
+    · exact absurd (threadsConcurrent_prefix (List.isPrefixOf_iff_prefix.mp hp) h) (by simp [htc])
   · intro u w k hu hw
     simp only [IProgram.deriveInput, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hu hw ⊢
     obtain ⟨a, ha, ka, -, rfl⟩ := hu

@@ -92,6 +92,7 @@ is wrong; the replacement is pending or recorded).
 | D75 | A hierarchy op's body runs once per instance; it is not repeated to drain transfers its other end still has. A program whose puts send more elements than the matching gets take (or the reverse) is not valid AIR, even if a lowering that keeps cores and DMAs running would complete it; it deadlocks here | ✅ 2026-12-04 ("not allowed": a design may not rely on persistence to consume extra elements) | — | `Chan.checkH_false` (deadlock) |
 | D76 | Refinement of D56 (2026-12-04): each instance of an `air.segment` (its `unroll` indices) also has its own streams for the channels whose endpoints are all inside it, as each `air.launch` instance does; endpoints in two segment instances never share a subchannel | ✅ 2026-12-04 ("segment instances each have their own streams") | — (model change pending: endpoint instance key) | `Chan.*` theorems (per stream) |
 | D77 | An op written without `async` (a channel transfer, a DMA, a D45 op, a hierarchy op; not `air.wait_all`, not a D60 decision) is ordered by what it touches, not by program order. Event `u` before `v` in program order, one of them written without `async` (or inside a hierarchy op without `async` that the other is outside of), is ordered before `v` when they conflict on memory (RAW, WAR, WAW), when `u` is written without `async` and `v` reads its result, or when they are transfers of one direction on one subchannel (D33). A put and a get of a subchannel it feeds are never ordered; if other edges still order them, the program deadlocks and is not valid. Edges join the events themselves, inside hierarchy bodies too; events of two instances of one concurrent op are not in program order. Every transfer is a rendezvous. A result of an async op is still ordered only by tokens (D57) | ✅ 2026-12-09 (all ops without `async`; no edge between the two ends of a transfer, a cycle through other edges is a deadlock; edges between the events themselves) | `Derive.lean` (`IProgram.deriveOrder`), `Instance` (`EventCtx.thread`), `ChanGlue.chanModel` (no buffered element) | `IProgram.deriveOrder_reach_iff` (the reduced edges order what the rule's every edge orders); `Chan.*` theorems, on the derived graph |
+| D78 | Herds of one name (`sym_name`) and one shape are phases of one herd, on the same cores (as mlir-air assumes, `AIRMiscPasses.cpp`: "different time phases of the same physical herd"). An L1 buffer allocated outside them and used only by them is one copy per core, kept from one phase to the next, when D72's conditions hold over all the phases (each copy written before it is read, in every execution); otherwise one buffer the cores share (D46). Phases not ordered by tokens race on a core's copy | ✅ 2026-12-10 (raised by the Gemma4 Triton-fused prefill: per-core state across prologue/body/epilogue herds) | `hierarchyInstance` (`IState.phaseCopies`: copies by buffer, herd name, sizes, point, segment and launch instance) | `Chan.scratch_irrelevant_of_killsOk` |
 
 ## D1. Blocking `air.wait_all` ✅
 
@@ -535,6 +536,11 @@ ordered by its conflicts):
 5. Every transfer is a rendezvous (D29, D53 for broadcasts).
 6. Unchanged: `air.wait_all` (D1, D25), D60's decisions, and D57: a result of an async op is ordered
    only by a token path.
+7. An async hierarchy op is a boundary (✅ 2026-12-10): order is derived only between events inside
+   the same async hierarchy instances. An op without `async` inside an async herd is ordered with
+   the events outside that herd, and with those of another async herd, only by tokens (as before
+   D77, D39). Without this, two async herds not ordered by tokens had the ops in their bodies
+   ordered as written (`@phases_unordered` in `Test/Air/d78.mlir`).
 
 Consequences, in VeIR's tests: a get written before its put no longer deadlocks; puts sending more
 than the gets take deadlock (D75) rather than leaving elements in a buffer; a "write, then signal
@@ -548,3 +554,18 @@ write is. Transfers of one subchannel and direction form a chain. That keeps loo
 the loop template (`LoopTemplate`), whose edges join consecutive iterations.
 `IProgram.deriveOrder_reach_iff` (`DeriveProof.lean`) proves it keeps the order: the program's edges
 with the reduced ones reach exactly what they reach with every edge of the rule.
+
+## D78. Phases of one herd (✅ 2026-12-10)
+
+mlir-air treats herds of one name as time phases of one physical herd (`AIRMiscPasses.cpp`, herd tile
+counting), and the Triton-XDNA Gemma4 fused prefill relies on it: its attention and GEMM herds are
+split into prologue, body and epilogue herds of one name, and each core keeps state in an L1 buffer
+allocated outside them. D72 gave each herd op its own copy per core, so the state could not pass
+from one phase to the next, and the buffer fell back to one buffer shared by 24 cores.
+
+D78: herds of one name and one shape are phases of one herd. The copy per core of D72 is per core of
+that herd, kept across its phases: keyed by the buffer, the herd's name, sizes and point, and the
+segment and launch instances around it. D72's check then runs over the whole execution, all phases
+included: each copy must be written before it is read, so what it held before the first phase is
+never seen (`Chan.scratch_irrelevant_of_killsOk`). Herds of different names, or phases not ordered by
+tokens, race as before (`Test/Air/d78.mlir`).

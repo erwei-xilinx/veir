@@ -10,9 +10,8 @@
 // RACES-NEXT:  DEADLOCK (proven, Chan.checkH_false): no execution completes; these events never finish: event 0 (air.channel.put), event 1 (air.channel.get)
 // RACES-LABEL: @sync_put_then_get:
 // RACES-NEXT:  no deadlock
-// Written get first, but ops without `async` are not in program order (D77): the two ends meet.
 // RACES-LABEL: @sync_get_then_put:
-// RACES-NEXT:  no deadlock (proven, Chan.checkH_true)
+// RACES-NEXT:  DEADLOCK (proven, Chan.checkH_false): no execution completes; these events never finish: event 0 (air.channel.get (sync)), event 1 (air.channel.put (sync))
 // RACES-LABEL: @stream_split:
 // RACES-NEXT:  no deadlock
 // RACES-LABEL: @order_race:

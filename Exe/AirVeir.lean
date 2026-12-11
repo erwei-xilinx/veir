@@ -238,7 +238,7 @@ def extractOrThrow (ctx : IRContext OpCode) (func : OperationPtr) (scalars : Lis
     IO IProgram := do
   match instantiate ctx func scalars with
   | .ok ip =>
-    let ip := (ip.sizeBarePointers ctx).deriveOrder ctx
+    let ip := ip.sizeBarePointers ctx
     unless ip.prog.graph.forwardB do
       throw (IO.userError s!"@{funcName ctx func}: the event graph is not topologically numbered")
     unless ip.decides.isEmpty do
@@ -483,6 +483,12 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
       | some (n, m) => s!" [on {n} chunks of {m} elements: Chan.chunked_soundR]"
       | none => ""
     out := out ++ [s!"  no deadlock (proven, Chan.checkH_true): an execution completes, and every execution can (Chan.completes_from_anywhere){via}"]
+    -- D81, D75: elements of synchronous puts no get takes are left in the channel: an error.
+    let left := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with
+      | some e => e.src.isSome && e.buffered && e.dsts.any (·.isNone)
+      | none => false
+    if !left.isEmpty then
+      out := out ++ [s!"  error: {left.length} element(s) of synchronous puts are never got: data left in the channel (D75, D81)"]
     let arr := cv.trace.toArray
     let mut seen : Std.HashSet (Nat × Nat × String) := {}
     if !cv.raceFree && cv.witnesses.isEmpty then

@@ -1,16 +1,17 @@
-// Decision D77: ops written without `async` are ordered by what they touch, not by program order.
+// Decision D81: ops written without `async` run line by line; a synchronous put completes when its
+// data is handed to the channel, a synchronous get when it has all its elements.
 module {
   air.channel @C []
   air.channel @L [1, 1]
 
-  // The put written first, then the get: the two ends of a transfer are never ordered.
+  // The put hands its data to the channel and completes; the get then takes it.
   func.func @put_then_get(%a: memref<4xi32>, %b: memref<4xi32>) {
     air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
     air.channel.get @C[] (%b[] [] []) : (memref<4xi32>)
     return
   }
 
-  // Written the other way round: the same.
+  // Written the other way round: the get waits for data the put after it would send. A deadlock.
   func.func @get_then_put(%a: memref<4xi32>, %b: memref<4xi32>) {
     air.channel.get @C[] (%b[] [] []) : (memref<4xi32>)
     air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
@@ -26,8 +27,7 @@ module {
     return
   }
 
-  // The copy overwrites what the put reads, and the get overwrites what the copy wrote: put, copy,
-  // get, in that order. A rendezvous cannot happen with its two ends ordered: a deadlock.
+  // The put hands over %a's values before the copy overwrites %a; the get writes them back.
   func.func @ends_ordered_through_copy(%a: memref<4xi32>, %b: memref<4xi32>) {
     air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
     memref.copy %b, %a : memref<4xi32> to memref<4xi32>
@@ -36,7 +36,7 @@ module {
   }
 
   // The front end's shape: a put in the launch body, the get in a herd after it, a copy of what the
-  // herd got after the herd. The copy is ordered after the get inside the herd.
+  // herd got after the herd.
   func.func @launch_to_herd(%a: memref<4xi32>, %o: memref<4xi32>, %r: memref<4xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%la=%a, %lo=%o, %lr=%r) : memref<4xi32>, memref<4xi32>, memref<4xi32> {
@@ -62,8 +62,8 @@ module {
     return
   }
 
-  // An async DMA written before a copy that overwrites what it reads: ordered (D77 joins async and
-  // sync ops that conflict).
+  // An async DMA written before a copy that overwrites what it reads, with no token between them:
+  // the copy does not wait for it (D82). A race.
   func.func @async_then_sync(%a: memref<4xi32>, %b: memref<4xi32>, %c: memref<4xi32>) {
     %t = air.dma_memcpy_nd async (%b[] [] [], %a[] [] []) : (memref<4xi32>, memref<4xi32>)
     memref.copy %c, %a : memref<4xi32> to memref<4xi32>

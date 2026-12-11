@@ -204,9 +204,10 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         let c := endCursor gr gcs[j]! m
         gcs := gcs.set! j c
         dsts := dsts ++ [endAt? gr c m]
-      -- D77: every transfer is a rendezvous, its ends written with `async` or not; a broadcast
-      -- element meets every get at once (D29, D53).
-      let buffered := false
+      -- D81: a synchronous put completes when its data is handed to the channel: its elements are
+      -- buffered. From an async put every transfer is a rendezvous, whatever its gets are, and a
+      -- broadcast element meets every get at once (D29, D53).
+      let buffered := (src.map (·.1.sync)).getD false
       let prev := if m == 0 then none else some (first + m - 1)
       elems := elems.push ⟨src.map (·.1.event), dsts.map fun d => d.map fun (ep, _, _) => ep.event, prev, buffered⟩
       srcOf := srcOf.push (src.map fun (ep, s, _) => (ep.event, m - s))

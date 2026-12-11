@@ -35,13 +35,13 @@
 // CHECK-NEXT: race: WAW on host alloc element 0
 //
 // A size from an argument not given is tried with sample values (sizes are positive). Past 1, the
-// put sends more than the get takes: no transfer is buffered (D77), so the put never finishes.
+// sync put sends more than the get takes: the rest is left in the channel, an error (D75, D81).
 // CHECK: @size_arg: transfer sizes depend on the scalar argument(s) %arg0, not given: each is tried with [1, 2, 3]
 // CHECK: @size_arg [%arg0 = 1]:
 // CHECK-NEXT: no deadlock
 // CHECK: @size_arg [%arg0 = 3]:
-// CHECK-NEXT: DEADLOCK (proven, Chan.checkH_false)
-// CHECK: note: 16 element(s) of puts no get takes (D34, D75)
+// CHECK-NEXT: no deadlock
+// CHECK-NEXT: error: 16 element(s) of synchronous puts are never got: data left in the channel (D75, D81)
 // CHECK: @size_arg: 2 of 3 case(s) not clean (above): not for every value of %arg0
 // ERR: error: @also_offset: 'scf.if': the branch condition is not known before running
 // ERR-SAME: scalar arguments not split (ArgSplit): %arg0: 'air.channel.put' reads it

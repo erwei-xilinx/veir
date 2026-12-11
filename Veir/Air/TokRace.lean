@@ -69,6 +69,10 @@ def addEv (idx : Array (List Nat)) (u : Nat) (as : List RAcc) : Array (List Nat)
 def bufIdx (n : Nat) (fp : Nat → List RAcc) (nb : Nat) : Array (List Nat) :=
   (List.range n).foldl (fun idx u => addEv idx u (fp u)) (Array.replicate nb [])
 
+/-- The same, counting only the accesses that write. -/
+def bufIdxW (n : Nat) (fp : Nat → List RAcc) (nb : Nat) : Array (List Nat) :=
+  bufIdx n (fun v => (fp v).filter (·.kind == .write)) nb
+
 theorem size_addEv (idx : Array (List Nat)) (u : Nat) (as : List RAcc) :
     (addEv idx u as).size = idx.size := by
   induction as generalizing idx with
@@ -127,6 +131,10 @@ theorem mem_bufIdx {n : Nat} {fp : Nat → List RAcc} {nb u : Nat} {a : RAcc} (h
     (ha : a ∈ fp u) (hb : a.buf < nb) : u ∈ (bufIdx n fp nb).getD a.buf [] :=
   (bufIdx_spec fp nb n).2 u hu a ha hb
 
+theorem mem_bufIdxW {n : Nat} {fp : Nat → List RAcc} {nb u : Nat} {a : RAcc} (hu : u < n)
+    (ha : a ∈ fp u) (hw : a.kind = .write) (hb : a.buf < nb) : u ∈ (bufIdxW n fp nb).getD a.buf [] :=
+  mem_bufIdx hu (List.mem_filter.mpr ⟨ha, by simp [hw]⟩) hb
+
 /-! ### The check -/
 
 /-- The pairs `u < v` of conflicting events, not two ends of a transfer, that no token path
@@ -134,11 +142,13 @@ orders. -/
 def tokRaces (g : DepGraph) (fp : Nat → List RAcc) (ex : Nat → Nat → Bool) (nb : Nat) :
     List (Nat × Nat) :=
   let idx := bufIdx g.size fp nb
+  let idxW := bufIdxW g.size fp nb
   let rows := g.reachRows
   (List.range g.size).flatMap fun v => (fp v).flatMap fun b =>
-    (idx.getD b.buf []).filterMap fun u =>
-      if u < v && !ex u v && !ex v u && (fp u).any (fun a => a.conflictsB b) &&
-          !g.reachFast rows u v then some (u, v) else none
+    -- A read conflicts only with writers.
+    ((if b.kind == .write then idx else idxW).getD b.buf []).filterMap fun u =>
+      if u < v && !ex u v && !ex v u && !g.reachFast rows u v &&
+          (fp u).any (fun a => a.conflictsB b) then some (u, v) else none
 
 /-- Every access of every event names a buffer below `nb`. -/
 def bufsBelowB (n : Nat) (fp : Nat → List RAcc) (nb : Nat) : Bool :=
@@ -152,8 +162,17 @@ theorem mem_tokRaces {g : DepGraph} {fp : Nat → List RAcc} {ex : Nat → Nat �
     (hab : a.Conflicts b) (hnb : a.buf < nb) (hx1 : ex u v = false) (hx2 : ex v u = false)
     (hr : g.reachFast g.reachRows u v = false) : (u, v) ∈ tokRaces g fp ex nb := by
   simp only [tokRaces, List.mem_flatMap, List.mem_range, List.mem_filterMap]
-  have hidx : u ∈ (bufIdx g.size fp nb).getD b.buf [] := by
-    rw [← hab.1]; exact mem_bufIdx (Nat.lt_trans hlt hv) ha hnb
+  have hidx : u ∈ ((if b.kind == .write then bufIdx g.size fp nb else bufIdxW g.size fp nb).getD b.buf []) := by
+    by_cases hw : b.kind = .write
+    · simp only [hw, BEq.rfl, ↓reduceIte]
+      rw [← hab.1]; exact mem_bufIdx (Nat.lt_trans hlt hv) ha hnb
+    · have hbw : (b.kind == .write) = false := by cases h : b.kind <;> simp_all
+      simp only [hbw, Bool.false_eq_true, ↓reduceIte]
+      have haw : a.kind = .write := by
+        rcases hab.2.1 with h | h
+        · exact h
+        · exact absurd h hw
+      rw [← hab.1]; exact mem_bufIdxW (Nat.lt_trans hlt hv) ha haw hnb
   refine ⟨v, hv, b, hb, u, hidx, ?_⟩
   have hc : (fp u).any (fun a => a.conflictsB b) = true :=
     List.any_eq_true.mpr ⟨a, ha, RAcc.conflictsB_iff.mpr hab⟩

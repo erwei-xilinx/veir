@@ -10,6 +10,7 @@ import Veir.Air.LoopTemplate
 import Veir.Air.LoopDeadGen
 import Veir.Air.TokRace
 import Veir.Air.Permute
+import Veir.Air.Derive
 import Veir.Air.ArgSplit
 -- Proofs no command uses: imported so that every build checks them.
 import Veir.Air.GlueFacts
@@ -395,35 +396,32 @@ def orderDesc (o : List (StreamKey × List Nat)) : String :=
 /-- D82: the pairs of events that conflict, are not the two ends of a transfer, and that no token
 path orders (`TokRace.tokRaceFree_of_tokRaceFreeB`, `tokRaceFree_of_compact`), with the compacted
 event footprints. -/
-def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (trace : List Chan.Label)
-    (fp : Chan.Label → List RAcc) : List (Nat × Nat) × (Nat → List RAcc) := Id.run do
+def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array (List RAcc)) :
+    List (Nat × Nat) × (Nat → List RAcc) := Id.run do
   let p := ip.prog
   let cp := cm.prog
-  let cv_trace := trace
+  let n := p.graph.size
   -- D82: events ordered only through a channel are not ordered. Every conflicting pair, other
   -- than the two ends of a transfer, needs a token path (TokRace.tokRaceFree_of_tokRaceFreeB).
-  -- Each event's footprint: what the labels it owns touch (a transfer's reads and writes are on
-  -- its labels, the rest on the event's finish).
-  let mut byEv : Array (List RAcc) := Array.replicate p.graph.size []
-  for x in cv_trace do
-    match x with
-    | .xfer k =>
-      -- A broadcast element meets every get at once (D53): each get's write is that get's.
-      let v := cm.owner x
-      let slotR : RAcc := ⟨ip.slotBuf, .read, [(Int.ofNat k, Int.ofNat k + 1)]⟩
-      if v < byEv.size then byEv := byEv.modify v (slotR :: ·)
-      let dsts := (cp.elems[k]?.map (·.dsts)).getD []
-      for i in [0:dsts.length] do
-        let w := (dsts[i]?.join).getD v
-        if w < byEv.size then byEv := byEv.modify w (cm.dstAccessR ip k i ++ ·)
-    | _ =>
-      let v := cm.owner x
-      if v < byEv.size then byEv := byEv.modify v (fp x ++ ·)
+  -- Each event's footprint, as ranges: what it touches itself, its channel pattern's positions
+  -- (`IProgram.shapeAccess`: a get's padding included, the whole buffer when only known when it
+  -- runs), and the results its start and finish read and write. Covering more is safe here.
+  let fp := ip.labelRFp ca cm fps0
+  let raw : Array (List RAcc) := (Array.range n).map fun v =>
+    (fps0[v]?.getD []) ++ (match ip.endpointShape v with
+      | .ok (some ep) => [ip.shapeAccess v ep]
+      | _ => []) ++ fp (.start v) ++ fp (.finish v)
   -- Joined per buffer and kind (TokRace.tokRaceFree_of_compact).
-  let compacted := byEv.map compactAcc
+  let compacted := raw.map compactAcc
   let fpE : Nat → List RAcc := fun v => compacted[v]?.getD []
+  -- The two ends of each transfer, from one element per chunk of elements that share them.
+  let ch := cm.chunking
+  let reps : List Chan.Elem :=
+    if ch.members.size < cp.elems.size && Chan.validB cp ch then
+      ch.members.toList.filterMap fun m => m[0]? >>= fun k => cp.elems[k]?
+    else cp.elems.toList
   let mut endsSet : Std.HashSet (Nat × Nat) := {}
-  for e in cp.elems do
+  for e in reps do
     if let some sEv := e.src then
       for d in e.dsts do
         if let some dEv := d then
@@ -434,7 +432,7 @@ def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (trace : List 
       if a == w then endsSet := (endsSet.insert (i, b)).insert (b, i)
     endsSet := (endsSet.insert (w, i)).insert (i, w)
   let ex : Nat → Nat → Bool := fun u v => endsSet.contains (u, v)
-  let nb := 1 + (List.range p.graph.size).foldl (fun m v => (fpE v).foldl (fun m a => max m a.buf) m) 0
+  let nb := 1 + (List.range n).foldl (fun m v => (fpE v).foldl (fun m a => max m a.buf) m) 0
   if tokRaceFreeB p.graph fpE ex nb then return ([], fpE)
   return ((tokRaces p.graph fpE ex nb).eraseDups, fpE)
 
@@ -469,7 +467,7 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       | some true =>
         let first := outcome ip (ip.runLabels ctx.raw ca cm cv.trace)
         if !outcomes.any (·.1 == first) then outcomes := outcomes ++ [(first, tag)]
-        let d82 := (d82Races ip ca cm cv.trace (ip.labelRFp ca cm fps0)).1
+        let d82 := (d82Races ip ca cm fps0).1
         if cv.raceFree then
           let thm := if cv.chunks.isSome then "Chan.outcome_uniqueCR, on chunks" else "Chan.outcome_uniqueR"
           if d82.isEmpty then
@@ -702,7 +700,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
           seen := seen.insert key
           out := out ++ [s!"  race: {kind} on {buffer} element {e} between {labelAt x} and {labelAt y}, which no execution order fixes: another complete execution fires them the other way round ({thm})"]
     -- D82: events ordered only through a channel are not ordered.
-    let (d82, fpE) := d82Races ip ca cm cv.trace fp
+    let (d82, fpE) := d82Races ip ca cm fps0
     -- Only on a program the channel model finds race-free: there every pair it lists is ordered
     -- in every execution, through a channel and not by tokens.
     if cv.raceFree && !d82.isEmpty then

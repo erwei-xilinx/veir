@@ -433,7 +433,7 @@ def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array 
     endsSet := (endsSet.insert (w, i)).insert (i, w)
   let ex : Nat → Nat → Bool := fun u v => endsSet.contains (u, v)
   let nb := 1 + (List.range n).foldl (fun m v => (fpE v).foldl (fun m a => max m a.buf) m) 0
-  if tokRaceFreeB p.graph fpE ex nb then return ([], fpE)
+  -- `tokRaceFreeB` is these pairs being none, every footprint's buffer below `nb` (true here).
   return ((tokRaces p.graph fpE ex nb).eraseDups, fpE)
 
 def cmdRun (args : Args) (file : String) : IO Unit := do
@@ -467,8 +467,8 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       | some true =>
         let first := outcome ip (ip.runLabels ctx.raw ca cm cv.trace)
         if !outcomes.any (·.1 == first) then outcomes := outcomes ++ [(first, tag)]
-        let d82 := (d82Races ip ca cm fps0).1
         if cv.raceFree then
+          let d82 := (d82Races ip ca cm fps0).1
           let thm := if cv.chunks.isSome then "Chan.outcome_uniqueCR, on chunks" else "Chan.outcome_uniqueR"
           if d82.isEmpty then
             lines := lines ++ [s!"  race-free: every execution ends with this memory ({thm}){tag}"]
@@ -700,9 +700,9 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
           seen := seen.insert key
           out := out ++ [s!"  race: {kind} on {buffer} element {e} between {labelAt x} and {labelAt y}, which no execution order fixes: another complete execution fires them the other way round ({thm})"]
     -- D82: events ordered only through a channel are not ordered.
-    let (d82, fpE) := d82Races ip ca cm fps0
-    -- Only on a program the channel model finds race-free: there every pair it lists is ordered
-    -- in every execution, through a channel and not by tokens.
+    -- D82 only on a program the channel model finds race-free: there every pair it lists is
+    -- ordered in every execution, through a channel and not by tokens.
+    let (d82, fpE) := if cv.raceFree then d82Races ip ca cm fps0 else ([], fun _ => [])
     if cv.raceFree && !d82.isEmpty then
       let witnessed : Std.HashSet (Nat × Nat) := seen.fold (fun acc (u, v, _) => (acc.insert (u, v)).insert (v, u)) {}
       for (u, v) in d82 do

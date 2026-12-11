@@ -13,7 +13,10 @@
 // RACES-LABEL: @shift_up: 2 event(s), 1 buffer(s), 1 race(s)
 // RACES-NEXT:  no deadlock
 // RACES-NEXT:  race: WAR on %arg0 element 1 between the read of element 1 of @C[] and the transfer of element 0 of @C[]
-// RACES-LABEL: @reuse_after_get: 3 event(s), 3 buffer(s), 0 race(s)
+// D36(b) is withdrawn (D82): the get completing does not order the write after the put.
+// RACES-LABEL: @reuse_after_get: 3 event(s), 3 buffer(s), 1 race(s)
+// RACES-NEXT:  no deadlock
+// RACES-NEXT:  race: WAR on %arg0 element 0 between event 0 (air.channel.put) and event 2 (air.dma_memcpy_nd): ordered only through a channel, with no token path between them (D82
 // RACES-LABEL: @reuse_unordered: 3 event(s), 3 buffer(s), 1 race(s)
 // RACES:       race: WAR on %arg0 element {{[0-9]+}} between the read of element {{[0-9]+}} of @C[] and the transfer of element {{[0-9]+}} of event 2 (air.dma_memcpy_nd)
 
@@ -22,6 +25,6 @@
 // INTERP-LABEL: @shift_down: %arg0 = [1 : i32, 2 : i32, 2 : i32, 3 : i32]
 // INTERP-NEXT:  race-free: every execution ends with this memory
 // INTERP-LABEL: @reuse_after_get:
-// INTERP-NEXT:  race-free: every execution ends with this memory
+// INTERP-NEXT:  every execution ends with this memory (Chan.outcome_uniqueCR, on chunks), but 1 pair(s) of events are ordered only through a channel: races under D82
 // INTERP-LABEL: @reuse_unordered:
 // INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently

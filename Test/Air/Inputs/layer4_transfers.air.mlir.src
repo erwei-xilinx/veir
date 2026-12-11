@@ -32,7 +32,8 @@ module {
     return
   }
 
-  // D36(b): writing a after the get that received it is ordered after the put's reads of a.
+  // Writing a after the get that received it: the get completing does not order the write after
+  // the put's reads (D36(b) withdrawn, D82). A race; the write needs the put's token.
   func.func @reuse_after_get(%a : memref<4xi32>, %x : memref<4xi32>, %b : memref<4xi32>) {
     %p = air.channel.put async @C[] (%a[] [] []) : (memref<4xi32>)
     %g = air.channel.get async @C[] (%x[] [] []) : (memref<4xi32>)
@@ -40,7 +41,7 @@ module {
     return
   }
 
-  // Without D36(b), the same write races with the put.
+  // With no token at all, the same write races with the put in the channel model too.
   func.func @reuse_unordered(%a : memref<4xi32>, %x : memref<4xi32>, %b : memref<4xi32>) {
     %p = air.channel.put async @C[] (%a[] [] []) : (memref<4xi32>)
     %g = air.channel.get async @C[] (%x[] [] []) : (memref<4xi32>)

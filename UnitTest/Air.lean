@@ -4,6 +4,7 @@ import Veir.Air.Pattern
 import Veir.Air.Schedule
 import Veir.Air.ArgSplit
 import Veir.Air.DeriveProof
+import Veir.Air.TokRace
 
 /-! Tests for the AIR event-graph model.
 
@@ -267,3 +268,15 @@ info: 'Veir.Air.DeriveInput.reach_edges_iff' depends on axioms: [propext, Classi
 -/
 #guard_msgs in
 #print axioms DeriveInput.reach_edges_iff
+
+/--
+info: 'Veir.Air.tokRaceFree_of_tokRaceFreeB' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms tokRaceFree_of_tokRaceFreeB
+
+/--
+info: 'Veir.Air.tokRaceFree_of_compact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms tokRaceFree_of_compact

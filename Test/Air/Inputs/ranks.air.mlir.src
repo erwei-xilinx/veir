@@ -4,7 +4,8 @@ module {
   air.channel @Sig [] {channel_type = "gpu_symmetric_heap"}
   func.func private @kernel(memref<4xi32>)
 
-  // Rank 0 fills its symmetric buffer and signals rank 1; rank 1 then reads rank 0's buffer.
+  // Rank 0 fills its symmetric buffer and signals rank 1; rank 1 then reads rank 0's buffer. Only
+  // the channel orders the read after the write, and no token joins two ranks: a race (D82).
   // Race-free; out = in.
   func.func @signalled_read(%out: memref<4xi32>, %in: memref<4xi32>) {
     %c2 = arith.constant 2 : index
@@ -61,8 +62,8 @@ module {
   }
 
   // air.custom: async, waited for by the DMA after it. No race.
-  // The signal written with tokens: the put waits for the write, the read for the get (D77: ops
-  // without `async` are ordered only by what they touch, and the flag touches nothing they do).
+  // The signal written with tokens inside each rank: still ordered across the ranks only by the
+  // channel, so still a race under D82.
   func.func @signalled_read_tokens(%out: memref<4xi32>, %in: memref<4xi32>) {
     %c2 = arith.constant 2 : index
     air.rank (%r) in (%sr=%c2) args(%o=%out, %i=%in) : memref<4xi32>, memref<4xi32> {

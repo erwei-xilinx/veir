@@ -46,7 +46,7 @@ is wrong; the replacement is pending or recorded).
 | D33 | Two endpoints on the same subchannel, in the same direction, with no token path between them, are an error (a channel FIFO-order race) | ✅ 2026-11-13 | layer 4 | — |
 | D34 | A subchannel is a stream of elements: puts and gets need not pair one to one; the i-th element put is the i-th element got. Elements no get takes leave an async put stuck (backpressure) | ✅ 2026-11-13 | layer 4 | — |
 | D35 | A sync `channel.put`/`channel.get` is a blocking event (as D24) | ✅ 2026-11-13; D77 withdrawn, in force again by D81 (2026-12-10) | layer 4 | — |
-| D36 | What a transfer orders, for memory: (a) within the transfer, a location read at stream step i and written at step j is defined iff i ≤ j; (b) a get's completion orders everything after it after the feeding put's reads of the elements it received | (a) ✅ 2026-11-13 (AIR-011); (b) ✅ 2026-11-13 ("this is why dependency canonicalization's transitive reduction holds") | `Veir.Air.Channels.raceEdges` | — |
+| D36 | What a transfer orders, for memory: (a) within the transfer, a location read at stream step i and written at step j is defined iff i ≤ j; (b) a get's completion orders everything after it after the feeding put's reads of the elements it received | (a) ✅ 2026-11-13 (AIR-011); (b) ✅ 2026-11-13 ("this is why dependency canonicalization's transitive reduction holds"); **(b) withdrawn 2026-12-10, see D82** | `Veir.Air.Channels.raceEdges` | — |
 | D37 | Instances: `herd` tiles and `segment` instances all run concurrently; `launch` instances may run in parallel or in any sequential order, so instances of one launch must not communicate (a channel between two of them is an error) | ✅ 2026-11-14 | layer 5 | — |
 | D38 | When a hierarchy op's token fires: after every event inside it, in every instance, has finished, including events nothing inside awaits (unlike `func.return`, D5). Conflicts with `channel_drain_hierarchy.mlir` under D30 | ✅ 2026-11-14 (reading (i), "I lean toward this"; reconfirmed "stick with (i)" after seeing that NPU erases segment tokens); `channel_drain_hierarchy.mlir`'s output then deadlocks | layer 5 | — |
 | D39 | A hierarchy op's dependencies gate the start of every instance; without a result it is blocking (as D24); a sync op inside an instance blocks only that instance | ✅ 2026-11-14; D77 withdrawn, in force again by D81 (2026-12-10) | layer 5 | — |
@@ -94,6 +94,7 @@ is wrong; the replacement is pending or recorded).
 | D77 | **Withdrawn as semantics 2026-12-10, see D81.** An op written without `async` (a channel transfer, a DMA, a D45 op, a hierarchy op; not `air.wait_all`, not a D60 decision) is ordered by what it touches, not by program order. Event `u` before `v` in program order, one of them written without `async` (or inside a hierarchy op without `async` that the other is outside of), is ordered before `v` when they conflict on memory (RAW, WAR, WAW), when `u` is written without `async` and `v` reads its result, or when they are transfers of one direction on one subchannel (D33). A put and a get of a subchannel it feeds are never ordered; if other edges still order them, the program deadlocks and is not valid. Edges join the events themselves, inside hierarchy bodies too; events of two instances of one concurrent op are not in program order. Every transfer is a rendezvous. A result of an async op is still ordered only by tokens (D57) | ✅ 2026-12-09 (all ops without `async`; no edge between the two ends of a transfer, a cycle through other edges is a deadlock; edges between the events themselves) | `Derive.lean` (`IProgram.deriveOrder`), `Instance` (`EventCtx.thread`), `ChanGlue.chanModel` (no buffered element) | `IProgram.deriveOrder_reach_iff` (the reduced edges order what the rule's every edge orders); `Chan.*` theorems, on the derived graph |
 | D78 | Herds of one name (`sym_name`) and one shape are phases of one herd, on the same cores (as mlir-air assumes, `AIRMiscPasses.cpp`: "different time phases of the same physical herd"). An L1 buffer allocated outside them and used only by them is one copy per core, kept from one phase to the next, when D72's conditions hold over all the phases (each copy written before it is read, in every execution); otherwise one buffer the cores share (D46). Phases not ordered by tokens race on a core's copy | ✅ 2026-12-10 (raised by the Gemma4 Triton-fused prefill: per-core state across prologue/body/epilogue herds) | `hierarchyInstance` (`IState.phaseCopies`: copies by buffer, herd name, sizes, point, segment and launch instance) | `Chan.scratch_irrelevant_of_killsOk` |
 | D81 | An op written without `async` runs line by line (D24, D35, D39, D45 again). A synchronous put completes when its data is handed to the channel: its elements are buffered, and later writes to its source do not change what is sent. A synchronous get completes when it has all its elements. A put from an async op is a rendezvous, its get sync or not; a broadcast from it meets every get at once (D29, D53). Elements of synchronous puts that no get takes are left in the channel: an error (D75). A front-end program must be correct under this reading; `air-dependency`, which runs non-conflicting ops in parallel, is an optimisation that must give the same result | ✅ 2026-12-10 (agreed with the author of the upstream draft: a synchronous put does not block; a launch-body get written before the segment that produces its data, as in test/xrt 30, is a bug) | `Veir.Air.Instance.pushEvent`, `IProgram.chanModel` (`buffered`) | `Chan.check_true`, `Chan.check_false` |
+| D82 | Tokens are the only order between events, for memory. A channel moves data from a put to its gets and orders nothing beyond its two ends: a get having completed does not order anything after the feeding put's reads (D36b withdrawn). Two events that touch a common element, one writing it, must be ordered by a token path (program order of synchronous ops included, D81), unless they are the two ends of one transfer, which the channel orders element by element (D36a). An op that needs a put to have read its source holds a token path to that put | ✅ 2026-12-10 (from the upstream-draft review: passes that reason over tokens and each op's own effects stay generic; mlir-air #2551's two bugs came from orders carried by channels) | `Veir.Air.TokRace` (`TokRaceFree`, `tokRaceFreeB`), `Exe/AirVeir.lean` (`raceLines`) | `TokRace.tokRaceFree_of_tokRaceFreeB` |
 
 ## D1. Blocking `air.wait_all` ✅
 
@@ -600,4 +601,39 @@ check is not part of this model.
 In VeIR's tests (`Test/Air/d81.mlir`): a get written before its put deadlocks; a put, a copy over
 its source and a get leave the get with the values handed over; a "write, then signal through a
 channel" orders the write before the reader again (`ranks.mlir`).
+
+## D82. Tokens are the only order between events (✅ 2026-12-10)
+
+A channel moves data from a put to its gets. It orders nothing beyond its two ends: a get having
+completed does not, by itself, order anything after the feeding put's reads. D36(b) said it did,
+and that is withdrawn. Two events that touch a common element, one writing it, must be ordered by a
+token path: the event graph, with the program order of synchronous ops (D81) and the start and end
+of hierarchy instances. The two ends of one transfer are the exception: the channel orders them
+element by element (D36(a)), and the channel model checks that.
+
+`air-veir races` checks it after the channel model, per order of the puts (D52): each event's
+footprint is what its labels touch, and `TokRace.tokRaceFreeB` compares the events that touch a
+common buffer, with the reachability rows of the event graph. `tokRaceFree_of_tokRaceFreeB` proves
+the check sound for `TokRaceFree`. A pair the channel model already reports is not reported again.
+
+Example (`Test/Air/d82.mlir`): a broadcast put reads an L2 buffer, a herd gets it, and the buffer is
+deallocated after the herd. Waiting for the herd alone is a race under D82; the dealloc must also
+hold the put's token.
+
+Across instances of a concurrent op (herd tiles, segment, launch and rank instances) no token can
+join two events, and D82 applies there too (decided 2026-12-10): writing shared memory and then
+signalling another instance through a channel is a race (`ranks.mlir`, `@signalled_read`). Data
+between instances travels in the channel itself: the producer puts its buffer, the consumer gets
+into its own and reads that. Neighbouring AIE tiles that share L1 are an implementation of such a
+transfer: the backend may place the consumer's buffer on the producer's and hand it over with locks
+instead of a DMA, as mlir-aie's objectFifo does, provided the producer does not write that memory
+again until the consumer is done with it. In the 182 captured `aircc` inputs no design signals
+through a channel to order shared memory; the neighbour sharing they contain (`col_relay`) has no
+synchronisation at all and is a race under D46 already.
+
+`air-veir run` reports one outcome when the channel model proves it, and says when D82 still finds
+pairs ordered only through a channel.
+
+Not yet covered: the loop template (`LoopTemplate`, `LoopCert`), used when a function cannot be
+instantiated, does not run this check.
 

@@ -37,7 +37,7 @@ is wrong; the replacement is pending or recorded).
 | D24 | `air.dma_memcpy_nd` without `async` is synchronous: it runs in program order, and the host waits for it | ✅ 2026-11-13; D77 withdrawn, in force again by D81 (2026-12-10) | `EventKind.dmaBlocking`, `Event.implicitDeps` | `steps_between_iff` (implicit edges) |
 | D25 | A synchronous op waits only for its own dependencies, not for earlier async ops it does not name | ✅ 2026-11-13 | `extractMem` | — |
 | D26 | `scf.for` iterations are issued in program order; only the tokens `iter_args` carry order iteration N+1 after N | from `docs/AIRComputeModel.md` ("an op that does not depend on `%t_prev` may begin before iteration N's `scf.yield` fires"); consistent with D3, D25 | `Veir.Air.Instance.forLoop` | — |
-| D27 | `scf.parallel` iterations are all concurrent; the result is the reduction of their values (`air.wait_all` joins). A blocking op (D45) inside an iteration orders only the rest of that iteration; after the loop the host waits for every iteration's blocking ops. `scf.forall` (without `shared_outs`) and `affine.parallel` (without reductions) are the same | from `docs/AIRComputeModel.md` ("all instances concurrent, tokens reduced"); blocking per iteration and `scf.forall`/`affine.parallel` ✅ 2026-11-17 ("only block this iteration"; "same as scf.parallel") | `Veir.Air.Instance.parallelIterations`, `parallelLoop`, `forallLoop`, `affineParallelLoop` | — |
+| D27 | **Refined by D80 (2026-12-10)**: the iterations may also run one at a time, in any order; VeIR still instantiates them overlapping and checks every order separately (D80). `scf.parallel` iterations are all concurrent; the result is the reduction of their values (`air.wait_all` joins). A blocking op (D45) inside an iteration orders only the rest of that iteration; after the loop the host waits for every iteration's blocking ops. `scf.forall` (without `shared_outs`) and `affine.parallel` (without reductions) are the same | from `docs/AIRComputeModel.md` ("all instances concurrent, tokens reduced"); blocking per iteration and `scf.forall`/`affine.parallel` ✅ 2026-11-17 ("only block this iteration"; "same as scf.parallel") | `Veir.Air.Instance.parallelIterations`, `parallelLoop`, `forallLoop`, `affineParallelLoop` | — |
 | D28 | A channel's `size` is a bundle of independent subchannels (any rank); each subchannel (one index) is its own FIFO | ✅ 2026-11-13 | layer 4 | — |
 | D29 | A channel is a spatial hardware stream between tiles. Without `broadcast_shape` it is one-to-one; with it, every put is consumed by N gets at different tiles, simultaneously. With `dest`, a packet flow routes each put to one destination chosen at run time | ✅ 2026-11-13 | layer 4 | — |
 | D30 | A transfer is buffered (unbounded) if either of its ends is sync, and a rendezvous (no buffer, so backpressure deadlock is possible) if both are async | ✅ 2026-11-13; refined by D81 (2026-12-10): an element is buffered iff its put is sync; from an async put it is a rendezvous, its get sync or not | layer 4 | — |
@@ -95,6 +95,7 @@ is wrong; the replacement is pending or recorded).
 | D78 | Herds of one name (`sym_name`) and one shape are phases of one herd, on the same cores (as mlir-air assumes, `AIRMiscPasses.cpp`: "different time phases of the same physical herd"). An L1 buffer allocated outside them and used only by them is one copy per core, kept from one phase to the next, when D72's conditions hold over all the phases (each copy written before it is read, in every execution); otherwise one buffer the cores share (D46). Phases not ordered by tokens race on a core's copy | ✅ 2026-12-10 (raised by the Gemma4 Triton-fused prefill: per-core state across prologue/body/epilogue herds) | `hierarchyInstance` (`IState.phaseCopies`: copies by buffer, herd name, sizes, point, segment and launch instance) | `Chan.scratch_irrelevant_of_killsOk` |
 | D81 | An op written without `async` runs line by line (D24, D35, D39, D45 again). A synchronous put completes when its data is handed to the channel: its elements are buffered, and later writes to its source do not change what is sent. A synchronous get completes when it has all its elements. A put from an async op is a rendezvous, its get sync or not; a broadcast from it meets every get at once (D29, D53). Elements of synchronous puts that no get takes are left in the channel: an error (D75). A front-end program must be correct under this reading; `air-dependency`, which runs non-conflicting ops in parallel, is an optimisation that must give the same result | ✅ 2026-12-10 (agreed with the author of the upstream draft: a synchronous put does not block; a launch-body get written before the segment that produces its data, as in test/xrt 30, is a bug) | `Veir.Air.Instance.pushEvent`, `IProgram.chanModel` (`buffered`) | `Chan.check_true`, `Chan.check_false` |
 | D82 | Tokens are the only order between events, for memory. A channel moves data from a put to its gets and orders nothing beyond its two ends: a get having completed does not order anything after the feeding put's reads (D36b withdrawn). Two events that touch a common element, one writing it, must be ordered by a token path (program order of synchronous ops included, D81), unless they are the two ends of one transfer, which the channel orders element by element (D36a). An op that needs a put to have read its source holds a token path to that put | ✅ 2026-12-10 (from the upstream-draft review: passes that reason over tokens and each op's own effects stay generic; mlir-air #2551's two bugs came from orders carried by channels) | `Veir.Air.TokRace` (`TokRaceFree`, `tokRaceFreeB`), `Exe/AirVeir.lean` (`raceLines`) | `TokRace.tokRaceFree_of_tokRaceFreeB` |
+| D80 | `scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in any order, overlapping or one at a time (D27 said all at once). Run one at a time in an order, each iteration waits for the blocking ops of the iterations before it, so a program must complete in every such order: a blocking op that needs an event of another iteration of a loop it is in, or of another loop's iteration that in turn waits, deadlocks in some order. Concurrency is only `air.herd`'s and `air.segment`'s (D37) | ✅ 2026-12-10 (from the upstream-draft review: AIR's loops follow upstream's meaning) | `Veir.Air.Permute` (`serialize`, `Gss`, `gssOkB`), `Exe/AirVeir.lean` (`d80Lines`) | `Chan.d80_free`, `Chan.d80_free_chunked`, `Chan.d80_deadlock`, `Chan.d80_deadlock_chunked`, `Chan.serialize_completes` |
 
 ## D1. Blocking `air.wait_all` ✅
 
@@ -618,4 +619,46 @@ pairs ordered only through a channel.
 
 Not yet covered: the loop template (`LoopTemplate`, `LoopCert`), used when a function cannot be
 instantiated, does not run this check.
+
+## D80. Parallel loops may run their iterations in any order (✅ 2026-12-10)
+
+`scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in
+any order, overlapping or one at a time. D27 had them all run at once; only `air.herd` and
+`air.segment` instances do (D37). Lowering a loop into a herd strengthens it to that.
+
+VeIR instantiates the iterations overlapping, as before, and checks every order of running them one
+at a time as programs of their own. Running a loop's iterations in the order `pos`, each iteration
+waits for the blocking ops (`EventKind.blocking`) of the iterations placed before it:
+`Chan.serialize p I pos` is `p` with those waits added to every event of the later iterations, the
+same streams, and nothing else. A program is deadlock-free under D80 when every such program
+completes.
+
+**No deadlock** (`Chan.serialize_completes`). Build the iteration graph `Gss`: `A → A'` when `A`
+has a blocking op and another iteration `B` of `A`'s loop, other than `A'`, has an event that a
+blocking op of `A'` needs in every execution (`HB`). If `p` completes and `Gss` has no cycle, every
+order completes. The proof: a cycle of waits in a serialized program needs an added wait; following
+it, the waits between iterations form a cycle of steps `X before B, B needed by Y`, and steps whose
+`B` is the next iteration fold into the one before (same loop, later position), leaving a cycle of
+`Gss` (`gss_cycle`). Without cycles a potential orders the labels of `p`'s complete execution
+(`potential_of_acyclic`), and firing them in that order is an execution of the serialized program
+(`complete_of_potential`, through `en_transfer`: what enables a label in `p` enables it in a program
+that only waits for more, once that has fired).
+
+`air-veir races` decides it with a certificate: for each label of a checked complete execution, the
+tracked events whose start it needs, as bits, closed along `hbPreds` (`ancOkB`), and ranks of the
+iterations that every edge of `Gss` read from those bits increases (`gssOkB`). Both are computed by
+untrusted code and checked; `d80_free` and, on chunked transfers, `d80_free_chunked` (serializing
+and chunking commute: `chunked_serialize`) give the verdict.
+
+**Deadlock** (`d80_deadlock`, `d80_deadlock_chunked`). When the ranks do not exist, `air-veir`
+tries orders: one placing each step of a cycle of `Gss` before its witness, the iterations' own
+order and its reverse, and checks each serialized program with `Chan.checkH`; a stuck one is a
+proven deadlock, reported with its order. If none is, the verdict is "not covered".
+
+Examples (`Test/Air/d80.mlir`): a loop whose iteration 1 gets what iteration 0 puts deadlocks run
+1 then 0; two loops in two tiles, each waiting on the other's second iteration, deadlock run 0 then
+1 in both; a loop whose iterations only put to separate subchannels, or whose ops are async, does
+not deadlock in any order.
+
+Not covered: the loop template (`LoopTemplate`), used when a function cannot be instantiated.
 

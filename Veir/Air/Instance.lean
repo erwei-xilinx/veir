@@ -458,9 +458,7 @@ def pushEvent (e : Event) (c : EventCtx) : IM Nat := do
   let id := st.events.size
   -- D81: an op written without `async` runs line by line: it waits for what comes before it and
   -- what comes after it waits for it (D24, D35, D39, D45).
-  let blocking := e.kind == .waitAllBlocking || e.kind == .dmaBlocking ||
-    e.kind == .putBlocking || e.kind == .getBlocking || e.kind == .scopeEndBlocking ||
-    e.kind == .syncOp || e.kind == .issueBlocking || e.kind == .decide
+  let blocking := e.kind.blocking
   -- A blocking event waits for the blocking events before it, so later events need only wait for
   -- the last one: the same order, with a linear number of edges.
   set { st with events := st.events.push { e with implicitDeps := st.blocking },

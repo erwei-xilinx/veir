@@ -5,6 +5,7 @@ import Veir.Air.Schedule
 import Veir.Air.ArgSplit
 import Veir.Air.DeriveProof
 import Veir.Air.TokRace
+import Veir.Air.Permute
 
 /-! Tests for the AIR event-graph model.
 
@@ -281,3 +282,23 @@ info: 'Veir.Air.tokRaceFree_of_compact' depends on axioms: [propext, Quot.sound]
 -/
 #guard_msgs in
 #print axioms tokRaceFree_of_compact
+
+/-! D80: every order of the parallel loops' iterations. -/
+/--
+info: 'Veir.Air.Chan.d80_free' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms Chan.d80_free
+
+/--
+info: 'Veir.Air.Chan.d80_free_chunked' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms Chan.d80_free_chunked
+
+/--
+info: 'Veir.Air.Chan.d80_deadlock_chunked' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms Chan.d80_deadlock_chunked
+

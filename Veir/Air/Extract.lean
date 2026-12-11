@@ -84,6 +84,13 @@ def EventKind.derived : EventKind → Bool
   | .dmaBlocking | .putBlocking | .getBlocking | .syncOp | .issueBlocking => true
   | _ => false
 
+/-- The events that block what comes after them in program order (D24, D35, D39, D45, D81):
+an op written without `async`, a blocking `air.wait_all`, and a D60 decision. -/
+def EventKind.blocking : EventKind → Bool
+  | .waitAllBlocking | .dmaBlocking | .putBlocking | .getBlocking | .scopeEndBlocking | .syncOp
+  | .issueBlocking | .decide => true
+  | _ => false
+
 structure Event where
   op : OperationPtr
   kind : EventKind

@@ -9,6 +9,7 @@ import Veir.Air.Running
 import Veir.Air.LoopTemplate
 import Veir.Air.LoopDeadGen
 import Veir.Air.TokRace
+import Veir.Air.Permute
 import Veir.Air.ArgSplit
 -- Proofs no command uses: imported so that every build checks them.
 import Veir.Air.GlueFacts
@@ -494,6 +495,142 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       for (o, tag) in outcomes.drop 1 do
         IO.println s!"  another order of puts ends differently (D52): {o}{tag}"
 
+/-- D80: the iterations of the program's parallel loops (`scf.parallel`, `scf.forall`,
+`affine.parallel`), each event's, from where it was instantiated, and which events block. -/
+def d80Iters (ip : IProgram) : Chan.Iters :=
+  let n := ip.prog.events.size
+  let blkA := ip.prog.events.map (·.kind.blocking)
+  let itA := (Array.range n).map fun v =>
+    ((ip.ctxs[v]?.map (·.thread)).getD []).filterMap fun (f, L, pt) => if f then some (L, pt) else none
+  Chan.Iters.ofArrays blkA itA
+
+/-- The events whose start each label of `u` needs, among the tracked ones, as bits: a certificate
+`Chan.ancOkB` checks. -/
+def d80Anc (q : Chan.Prog) (u : List Chan.Label) (track : Nat → Bool) : Std.HashMap Chan.Label Nat := Id.run do
+  let mut m : Std.HashMap Chan.Label Nat := {}
+  for l in u do
+    let own := match l with | .start v => if track v then 1 <<< v else 0 | _ => 0
+    let bits := (Chan.hbPreds q l).foldl (fun acc z => acc ||| m.getD z 0) own
+    m := m.insert l bits
+  return m
+
+/-- The iteration graph's edges, read from `anc`, each with the iteration that makes it:
+`(A, A', B)`. -/
+def d80Edges (n : Nat) (I : Chan.Iters) (anc : Chan.Label → Nat) : List (Chan.Node × Chan.Node × Chan.Node) := Id.run do
+  let ev := (List.range n).filter fun e => !(I.it e).isEmpty
+  let nodes := (ev.flatMap I.it).eraseDups
+  let mut out : List (Chan.Node × Chan.Node × Chan.Node) := []
+  for b in List.range n do
+    if I.blk b then
+      for A' in I.it b do
+        let bits := anc (.finish b)
+        for e in ev do
+          if bits.testBit e then
+            for B in I.it e do
+              for A in nodes do
+                if A.1 == B.1 && A != B && B != A' then out := (A, A', B) :: out
+  return out.eraseDups
+
+/-- Longest-path ranks of a graph, or none when it has a cycle. -/
+def d80Ranks (nodes : List Chan.Node) (edges : List (Chan.Node × Chan.Node)) : Option (Std.HashMap Chan.Node Nat) := Id.run do
+  let mut r : Std.HashMap Chan.Node Nat := nodes.foldl (fun m x => m.insert x 0) {}
+  for _ in [0:nodes.length + 1] do
+    let mut changed := false
+    for (a, b) in edges do
+      let ra := r.getD a 0
+      if r.getD b 0 ≤ ra then
+        r := r.insert b (ra + 1)
+        changed := true
+    if !changed then return some r
+  return none
+
+/-- A cycle of the iteration graph, as its edges with their witnesses. -/
+def d80Cycle (edges : List (Chan.Node × Chan.Node × Chan.Node)) : Option (List (Chan.Node × Chan.Node × Chan.Node)) := Id.run do
+  let starts := (edges.map (·.1)).eraseDups
+  for s in starts do
+    -- Breadth-first from `s`, remembering the edge into each node, until `s` is reached again.
+    let mut prev : Std.HashMap Chan.Node (Chan.Node × Chan.Node × Chan.Node) := {}
+    let mut frontier : List Chan.Node := [s]
+    let mut found : Option (Chan.Node × Chan.Node × Chan.Node) := none
+    for _ in [0:edges.length + 1] do
+      if found.isSome || frontier.isEmpty then break
+      let mut next : List Chan.Node := []
+      for x in frontier do
+        for (a, b, w) in edges do
+          if a == x then
+            if b == s && found.isNone then found := some (a, b, w)
+            else if !prev.contains b && b != s then
+              prev := prev.insert b (a, b, w)
+              next := b :: next
+      frontier := next
+    if let some last := found then
+      let mut path := [last]
+      let mut cur := last.1
+      for _ in [0:edges.length + 1] do
+        if cur == s then break
+        match prev[cur]? with
+        | some ed => path := ed :: path; cur := ed.1
+        | none => break
+      return some path
+  return none
+
+/-- Orders to try for a deadlock: one placing each step's iteration before its witness, the
+iterations' own order, and its reverse. -/
+def d80Orders (nodes : List Chan.Node) (cycle : Option (List (Chan.Node × Chan.Node × Chan.Node))) :
+    List (Chan.Node → Nat) := Id.run do
+  let natural : Std.HashMap Chan.Node Nat := (nodes.zipIdx).foldl (fun m (x, i) => m.insert x i) {}
+  let mut out : List (Chan.Node → Nat) := []
+  if let some cyc := cycle then
+    -- Sources get the lowest positions, witnesses the highest, the rest stay as they are.
+    let srcs := cyc.map (·.1)
+    let wits := cyc.map (·.2.2)
+    let big := nodes.length + 1
+    out := out ++ [fun x => if srcs.contains x then 0 else if wits.contains x then 2 * big + natural.getD x 0 else big + natural.getD x 0]
+  out := out ++ [fun x => natural.getD x 0, fun x => nodes.length - natural.getD x 0]
+  return out
+
+/-- D80's verdict on one channel model: none when the program has no parallel loop or does not
+complete when its iterations overlap. -/
+def d80Lines (ip : IProgram) (cm : ChanModel) : List String := Id.run do
+  let I := d80Iters ip
+  let n := ip.prog.events.size
+  let ev := (List.range n).filter fun e => !(I.it e).isEmpty
+  if ev.isEmpty then return []
+  let nodes := (ev.flatMap I.it).eraseDups
+  let loops := (nodes.map (·.1)).eraseDups.length
+  let cp := cm.prog
+  let ch := cm.chunking
+  let useChunks := ch.members.size < cp.elems.size && Chan.validB cp ch && Chan.wfB cp
+  let q := if useChunks then Chan.chunked cp ch else cp
+  let idx := Chan.buildIndex q
+  let t := Chan.genTrace q idx
+  if Chan.checkH q idx t != some true then return []
+  let track : Nat → Bool := fun e => !(I.it e).isEmpty
+  let ancM := d80Anc q t track
+  let anc : Chan.Label → Nat := fun l => ancM.getD l 0
+  let edges := d80Edges n I anc
+  let thmF := if useChunks then "Chan.d80_free_chunked" else "Chan.d80_free"
+  match d80Ranks nodes (edges.map fun (a, b, _) => (a, b)) with
+  | some r =>
+    if Chan.gssOkB q I t anc (fun x => r.getD x 0) then
+      return [s!"  no deadlock in any order of the iterations of {loops} parallel loop(s) (proven, {thmF}; D80)"]
+    else
+      return [s!"  internal error: the D80 certificate does not check"]
+  | none =>
+    let thmD := if useChunks then "Chan.d80_deadlock_chunked" else "Chan.d80_deadlock"
+    for pos in d80Orders nodes (d80Cycle edges) do
+      let qs := Chan.serialize q I pos
+      let idx' := Chan.buildIndex qs
+      let t' := Chan.genTrace qs idx'
+      if Chan.checkH qs idx' t' == some false then
+        let desc := (nodes.map (·.1)).eraseDups.map fun L =>
+          let its := (nodes.filter (·.1 == L)).mergeSort (fun a b => pos a ≤ pos b)
+          let first := (ev.find? fun e => (I.it e).any (·.1 == L)).getD 0
+          s!"the parallel loop around event {first}{pathStr ((ip.ctxs[first]?.map (·.path)).getD [])}: " ++
+            " then ".intercalate (its.map fun x => toString x.2)
+        return [s!"  DEADLOCK under D80 (proven, {thmD}): the iterations of a parallel loop may run one at a time, and run so in this order no execution completes: {"; ".intercalate desc}"]
+    return [s!"  error: not covered (D80): an order of the iterations of the parallel loops may deadlock; none tried does"]
+
 /-- What `races` reports for one model (one order of the puts, D52): its proven verdicts. -/
 def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     (fps0 : Array (List RAcc)) (eventAt : Nat → String) : List String := Id.run do
@@ -534,6 +671,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
       | some (n, m) => s!" [on {n} chunks of {m} elements: Chan.chunked_soundR]"
       | none => ""
     out := out ++ [s!"  no deadlock (proven, Chan.checkH_true): an execution completes, and every execution can (Chan.completes_from_anywhere){via}"]
+    out := out ++ d80Lines ip cm
     -- D81, D75: elements of synchronous puts no get takes are left in the channel: an error.
     let left := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with
       | some e => e.src.isSome && e.buffered && e.dsts.any (·.isNone)

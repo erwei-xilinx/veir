@@ -458,7 +458,9 @@ Read from mlir-air `9848a566f` (the op's description in `AIR.td`, its verifier, 
 2. A transfer moves no element before its issue has run. Otherwise the channel op's own
    dependencies and D28-D36, D51 apply unchanged.
 3. Its pattern is the tagged op's, with `offset` added to its start, in elements (after folding the
-   strides, unlike D14's convention), or with `length` as its outermost extent.
+   strides, unlike D14's convention), or with `length` as its outermost extent. A whole transfer
+   (no offsets, sizes or strides) is its memref's shape, row-major, so `length` is its number of
+   rows (2026-12-11: it was ignored there; `test/xrt/60_host_issued_l2_length` deadlocked).
 4. An async issue's token fires once the transfer is started, not finished (`eraseIssue`: what waited
    on the token waits on what the issue waited on).
 5. A count of issues other than N per execution of the tagged op is an error.

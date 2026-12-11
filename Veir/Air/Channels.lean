@@ -165,6 +165,7 @@ def IProgram.endpointShape (ip : IProgram) (v : Nat) (issue : Option Nat := none
   -- D54: the issue gives the outermost length, or an offset in elements added to every position:
   -- known before running (host values), or read when the issue runs.
   let mut sizes ← entries info.side.sizes
+  let mut strides0 := strides0
   let mut shift : Int := 0
   let mut shiftBy : Option Nat := none
   if let some i := issue then
@@ -174,7 +175,16 @@ def IProgram.endpointShape (ip : IProgram) (v : Nat) (issue : Option Nat := none
       match ic.env[lv]? with
       | some (.val x) =>
         match x.toInt? with
-        | some n => if sizes.size > 0 then sizes := sizes.set! 0 n
+        | some n =>
+          -- A whole transfer is its memref's shape, row-major: the length replaces the outermost
+          -- dimension's extent there too.
+          if whole then
+            if t.unranked || t.leadingDyn || t.shape.isEmpty then
+              throw s!"{what}: a length on a whole transfer of this memref is not supported"
+            sizes := (t.shape.map (Int.ofNat ·)).toArray
+            strides0 := t.strides.toArray
+            offs := Array.replicate t.shape.length 0
+          if sizes.size > 0 then sizes := sizes.set! 0 n
         | none => throw s!"{what}: the length air.channel.issue gives is not known before running (pass --args)"
       | _ => throw s!"{what}: a length computed by an event is not supported (D54: a host issue gives a launch value)"
     if let some ov := ii.offset then

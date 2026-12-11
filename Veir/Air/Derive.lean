@@ -6,31 +6,28 @@ namespace Veir.Air
 
 @[expose] public section
 
-/-! # D77: the order of ops written without `async`
+/-! # D77's rules: an order derived from conflicts
 
-An AIR op written without `async` (a channel transfer, a DMA, a `memref` or `linalg` op, ...) does
-not take its place by program order. Its order with the events around it is derived from what they
-touch, as `air-dependency` derives it: event `u` before event `v` in program order, at least one of
-them written without `async`, is ordered before `v` when
+Not the meaning of ops written without `async` (that is line by line, D81), and not applied by the
+instantiation. These are the rules `air-dependency` follows when it turns line-by-line code into an
+async program (SEMANTICS.md D77): event `u` before event `v` in program order, at least one of
+them written without `async`, gets an edge `u → v` when
 
 - they touch a common element and one of them writes it (RAW, WAR, WAW), or
 - `u` is written without `async` and `v` reads a result of it (an offset included, D62); a result
   of an async op is still ordered only by a token path (D4, D57), or
 - they are transfers of one direction on one subchannel (D33),
 
-unless one is a put and the other a get of a subchannel it feeds: the two ends of a transfer are
-never ordered, as a rendezvous needs both running. When the other edges still put one end before the
-other, the program deadlocks, and is not valid.
+unless one is a put and the other a get of a subchannel it feeds: in the async program the
+transfer is a rendezvous, which needs both running. When the other edges still put one end before
+the other, the async program deadlocks without a buffer: the compiler must copy or reject (D81).
 
 Edges join the events themselves, inside hierarchy bodies too (not the hierarchy ops around them).
 A hierarchy op written without `async` makes each event inside it count as written without `async`
-for the events outside it. An async hierarchy op is a boundary: order is derived only between
-events inside the same async hierarchy instances; across it, only tokens order.
-Events of two instances of one concurrent op (herd tiles, segment, launch and rank instances, the
-iterations of a parallel loop) are not in program order: a conflict between them stays a race.
-
-`air.wait_all` keeps D1 and D25, and the decisions of D60 still block. Async ops keep their tokens;
-they also get the edges above to and from the ops written without `async`.
+for the events outside it. An async hierarchy op is a boundary: edges are derived only between
+events inside the same async hierarchy instances. Events of two instances of one concurrent op
+(herd tiles, segment, launch and rank instances, the iterations of a parallel loop) get no edge from
+program order.
 -/
 
 /-- Whether two events part at two instances of one concurrent op. -/
@@ -178,7 +175,7 @@ def joinStep : List (Int × Int) → Int × Int → List (Int × Int)
 /-- Ranges that follow each other joined. -/
 def joinRuns (rs : List (Int × Int)) : List (Int × Int) := (rs.foldl joinStep []).reverse
 
-/-- What a channel event touches, for D77: the positions its pattern names (a get's padding
+/-- What a channel event touches, for the derived order: the positions its pattern names (a get's padding
 included, which it writes zeros to, D31), or its whole buffer when they are only known when it runs
 (an offset an event computes, or an `air.channel.issue`). -/
 def IProgram.shapeAccess (ip : IProgram) (v : Nat) (sh : EpShape) : RAcc :=
@@ -207,7 +204,7 @@ def endsOf : Option EpShape → Option EpShape → Bool
 def IProgram.threadOf (ip : IProgram) (v : Nat) : List (Bool × Nat × List Int) :=
   (ip.ctxs[v]?.map (·.thread)).getD []
 
-/-- Whether an event is written without `async` (D77). -/
+/-- Whether an event is written without `async`. -/
 def IProgram.derivedEv (ip : IProgram) (v : Nat) : Bool :=
   (ip.prog.events[v]?.map (·.kind.derived)).getD false
 
@@ -217,7 +214,7 @@ def IProgram.syncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) : L
     if !loop && (ip.prog.events[s]?.map (·.op.getNumResults! ctx == 0)).getD false then some s
     else none
 
-/-- The async hierarchy instances around an event (D77): their start events and points. Order is
+/-- The async hierarchy instances around an event: their start events and points. Order is
 derived only within one of them; across their boundary only tokens order. -/
 def IProgram.asyncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) :
     List (Nat × List Int) :=
@@ -225,7 +222,7 @@ def IProgram.asyncScopesOf (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) :
     if !loop && (ip.prog.events[s]?.map (·.op.getNumResults! ctx != 0)).getD false then some (s, pt)
     else none
 
-/-- What D77 derives from, for a program. -/
+/-- What the derived order is computed from, for a program. -/
 def IProgram.deriveInput (ctx : IRContext OpCode) (ip : IProgram) : DeriveInput :=
   let events := ip.prog.events
   let n := events.size
@@ -264,7 +261,7 @@ def IProgram.deriveInput (ctx : IRContext OpCode) (ip : IProgram) : DeriveInput 
     -- Past both arrays an event is neither written without `async` nor inside a hierarchy op.
     active := (List.range (max n ip.ctxs.size)).any fun v => derived v || !(syncScopes v).isEmpty }
 
-/-- D77: each event's dependencies, with the edges derived for the ops written without `async`
+/-- D77's rules: each event's dependencies, with the edges derived for the ops written without `async`
 (`DeriveInput.reach_edges_iff`: the same order as the rule's every edge). -/
 def IProgram.deriveOrder (ctx : IRContext OpCode) (ip : IProgram) : IProgram :=
   let inp := ip.deriveInput ctx

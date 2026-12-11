@@ -53,7 +53,8 @@ structure EventCtx where
   segInst : Option (Nat × List Int) := none
   /-- The concurrent instances it belongs to, outermost first: a hierarchy instance (`false`, its
   start event, its point) or a parallel loop iteration (`true`, the loop's number, its point).
-  Two events are in program order unless they part at two instances of one op (D77). -/
+  Two events part at two instances of one op when their lists differ there (used by D77's rules,
+  `Derive.lean`). -/
   thread : List (Bool × Nat × List Int) := []
 deriving Inhabited
 

@@ -11,7 +11,7 @@
 // Two names, two herds: one buffer the cores share.
 // CHECK-LABEL: @two_names: 9 event(s), 3 buffer(s), 1 race(s)
 // CHECK:       race: WAW on alloc in event 0
-// The second phase does not wait for the first (D77: across an async herd only tokens order).
+// The second phase does not wait for the first: across an async herd only tokens order (D39).
 // CHECK-LABEL: @phases_unordered:
 // CHECK-SAME:  race(s)
 // CHECK:       race:

@@ -256,7 +256,8 @@ info: 'Veir.Air.ArgSplit.combos_cover' depends on axioms: [propext, Classical.ch
 #guard_msgs in
 #print axioms ArgSplit.combos_cover
 
-/-! D77: the edges `deriveOrder` adds order what the rule's every edge orders. -/
+/-! D77's rules (an optimisation's order, not semantics): the edges `deriveOrder` adds order what
+the rule's every edge orders. -/
 /--
 info: 'Veir.Air.IProgram.deriveOrder_reach_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/

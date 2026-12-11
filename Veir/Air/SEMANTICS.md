@@ -91,7 +91,7 @@ is wrong; the replacement is pending or recorded).
 | D74 | Refinement of D70 (2026-12-03): a DMA whose pattern is not known before running faults on a position past the extent of a bare pointer known before running, as `memref.load` and `memref.store` do; its footprint is then the whole buffer within that extent | ✅ 2026-12-03 ("agree with D74") | `checkExtent`, `IProgram.dmaPlan` | `labelFramed_finish_wholeDma` |
 | D75 | A hierarchy op's body runs once per instance; it is not repeated to drain transfers its other end still has. A program whose puts send more elements than the matching gets take (or the reverse) is not valid AIR, even if a lowering that keeps cores and DMAs running would complete it; it deadlocks here | ✅ 2026-12-04 ("not allowed": a design may not rely on persistence to consume extra elements) | — | `Chan.checkH_false` (deadlock) |
 | D76 | Refinement of D56 (2026-12-04): each instance of an `air.segment` (its `unroll` indices) also has its own streams for the channels whose endpoints are all inside it, as each `air.launch` instance does; endpoints in two segment instances never share a subchannel | ✅ 2026-12-04 ("segment instances each have their own streams") | — (model change pending: endpoint instance key) | `Chan.*` theorems (per stream) |
-| D77 | **Withdrawn as semantics 2026-12-10, see D81.** An op written without `async` (a channel transfer, a DMA, a D45 op, a hierarchy op; not `air.wait_all`, not a D60 decision) is ordered by what it touches, not by program order. Event `u` before `v` in program order, one of them written without `async` (or inside a hierarchy op without `async` that the other is outside of), is ordered before `v` when they conflict on memory (RAW, WAR, WAW), when `u` is written without `async` and `v` reads its result, or when they are transfers of one direction on one subchannel (D33). A put and a get of a subchannel it feeds are never ordered; if other edges still order them, the program deadlocks and is not valid. Edges join the events themselves, inside hierarchy bodies too; events of two instances of one concurrent op are not in program order. Every transfer is a rendezvous. A result of an async op is still ordered only by tokens (D57) | ✅ 2026-12-09 (all ops without `async`; no edge between the two ends of a transfer, a cycle through other edges is a deadlock; edges between the events themselves) | `Derive.lean` (`IProgram.deriveOrder`), `Instance` (`EventCtx.thread`), `ChanGlue.chanModel` (no buffered element) | `IProgram.deriveOrder_reach_iff` (the reduced edges order what the rule's every edge orders); `Chan.*` theorems, on the derived graph |
+| D77 | **Not semantics** (withdrawn 2026-12-10, D81): the rules an order derived from conflicts must follow, i.e. what `air-dependency` may do when it turns line-by-line code into tokens. Event `u` before `v`, one of them written without `async`, gets an edge when they conflict on memory, when `v` reads a result of `u` (D62), or when they are transfers of one direction on one subchannel (D33); never between the two ends of a transfer; between the events themselves, not whole hierarchy ops (mlir-air #2551); not across instances of a concurrent op, nor across an async hierarchy op. When these edges order the two ends of a transfer through a third op, the program needs a real buffer (D81): the compiler copies or rejects it. The result must equal the line-by-line program's (D81) | ✅ 2026-12-09 as semantics; withdrawn and kept as optimisation rules 2026-12-10 | `Veir.Air.Derive` (`IProgram.deriveOrder`, not applied by the instantiation) | `IProgram.deriveOrder_reach_iff` |
 | D78 | Herds of one name (`sym_name`) and one shape are phases of one herd, on the same cores (as mlir-air assumes, `AIRMiscPasses.cpp`: "different time phases of the same physical herd"). An L1 buffer allocated outside them and used only by them is one copy per core, kept from one phase to the next, when D72's conditions hold over all the phases (each copy written before it is read, in every execution); otherwise one buffer the cores share (D46). Phases not ordered by tokens race on a core's copy | ✅ 2026-12-10 (raised by the Gemma4 Triton-fused prefill: per-core state across prologue/body/epilogue herds) | `hierarchyInstance` (`IState.phaseCopies`: copies by buffer, herd name, sizes, point, segment and launch instance) | `Chan.scratch_irrelevant_of_killsOk` |
 | D81 | An op written without `async` runs line by line (D24, D35, D39, D45 again). A synchronous put completes when its data is handed to the channel: its elements are buffered, and later writes to its source do not change what is sent. A synchronous get completes when it has all its elements. A put from an async op is a rendezvous, its get sync or not; a broadcast from it meets every get at once (D29, D53). Elements of synchronous puts that no get takes are left in the channel: an error (D75). A front-end program must be correct under this reading; `air-dependency`, which runs non-conflicting ops in parallel, is an optimisation that must give the same result | ✅ 2026-12-10 (agreed with the author of the upstream draft: a synchronous put does not block; a launch-body get written before the segment that produces its data, as in test/xrt 30, is a bug) | `Veir.Air.Instance.pushEvent`, `IProgram.chanModel` (`buffered`) | `Chan.check_true`, `Chan.check_false` |
 | D82 | Tokens are the only order between events, for memory. A channel moves data from a put to its gets and orders nothing beyond its two ends: a get having completed does not order anything after the feeding put's reads (D36b withdrawn). Two events that touch a common element, one writing it, must be ordered by a token path (program order of synchronous ops included, D81), unless they are the two ends of one transfer, which the channel orders element by element (D36a). An op that needs a put to have read its source holds a token path to that put | ✅ 2026-12-10 (from the upstream-draft review: passes that reason over tokens and each op's own effects stay generic; mlir-air #2551's two bugs came from orders carried by channels) | `Veir.Air.TokRace` (`TokRaceFree`, `tokRaceFreeB`), `Exe/AirVeir.lean` (`raceLines`) | `TokRace.tokRaceFree_of_tokRaceFreeB` |
@@ -511,58 +511,40 @@ extent, so an access whose positions are not known, taken as the whole extent, m
 and two such accesses meet at position 0. A position computed when running (D23, D54) past the
 extent reads an undefined value. `Test/Air/d63.mlir`.
 
-## D77. The order of ops written without `async` (✅ 2026-12-09)
+## D77. Rules for an order derived from conflicts (semantics 2026-12-09; withdrawn 2026-12-10)
 
-**Withdrawn as semantics on 2026-12-10 (D81).** The front-end programs it was meant to accept
-(test/xrt 30, 56, 57: a get written before the segment that produces its data) are bugs: a program
-must be correct run line by line. That they run on hardware comes from `air-dependency` ordering
-by conflicts, an optimisation, not the meaning of the ops. The text below is kept for its rules,
-which an order derived from conflicts must follow (`Derive.lean`, `DeriveProof.lean`); the
-instantiation no longer applies `deriveOrder`.
+D77 first made these rules the meaning of ops written without `async`. That is withdrawn (D81): a
+program means what it does run line by line, and the front-end programs D77 was meant to accept
+(test/xrt 30, 56, 57: a get written before the segment that produces its data) are bugs. What
+remains are the rules `air-dependency` follows when it turns line-by-line code into an async
+program, an optimisation whose result must equal the line-by-line program's:
 
-Before D77, an op written without `async` was a blocking event in program order (D24, D35, D39,
-D45), and a transfer with such an end was buffered without bound (D30, D51, D53). The front end
-writes almost only such ops (18470 of the 18476 channel ops in 182 captured `aircc` inputs), so its
-programs relied on that buffer: the launch body puts, and the herd that gets is written after it.
-No hardware has that buffer; what makes those programs work is that `air-dependency` orders them by
-what they touch, not by program order.
-
-D77 states that as the meaning of the ops themselves (from the discussion of the upstream
-decomposition, where an op's synchronous form is "async, then wait", and a region of such ops is
-ordered by its conflicts):
-1. Event `u` before event `v` in program order, at least one of them written without `async`, is
-   ordered before `v` when they touch a common element and one writes it, when `u` is written
-   without `async` and `v` reads a result of it (an offset included, D62), or when they are
-   transfers of one direction on one subchannel (D33). A hierarchy op without `async` makes each
-   event inside it count as written without `async` for the events outside it.
-2. A put and a get of a subchannel the put feeds are never ordered: a rendezvous needs both
-   running. If the other edges still order them, the program deadlocks and is not valid
-   (`@ends_ordered_through_copy` in `Test/Air/d77.mlir`).
+1. Event `u` before `v` in program order, at least one of them written without `async`, gets an
+   edge `u → v` when they touch a common element and one writes it, when `u` is written without
+   `async` and `v` reads a result of it (an offset included, D62), or when they are transfers of
+   one direction on one subchannel (D33). A hierarchy op without `async` makes each event inside
+   it count as written without `async` for the events outside it.
+2. No edge between a put and a get of a subchannel it feeds: in the async program the transfer is a
+   rendezvous (D81), which needs both running.
 3. Edges join the events themselves, inside hierarchy bodies too, never a whole hierarchy op (that
-   is how a herd came to wait for the puts feeding its own gets, mlir-air#2551).
-4. Events of two instances of one concurrent op (herd tiles; segment, launch and rank instances;
-   parallel loop iterations) are not in program order: a conflict between them stays a race.
-5. Every transfer is a rendezvous (D29, D53 for broadcasts).
-6. Unchanged: `air.wait_all` (D1, D25), D60's decisions, and D57: a result of an async op is ordered
-   only by a token path.
-7. An async hierarchy op is a boundary (✅ 2026-12-10): order is derived only between events inside
-   the same async hierarchy instances. An op without `async` inside an async herd is ordered with
-   the events outside that herd, and with those of another async herd, only by tokens (as before
-   D77, D39). Without this, two async herds not ordered by tokens had the ops in their bodies
-   ordered as written (`@phases_unordered` in `Test/Air/d78.mlir`).
+   is how a herd came to wait for the puts feeding its own gets, mlir-air #2551).
+4. No edge from program order between two instances of one concurrent op (herd tiles; segment,
+   launch and rank instances; parallel loop iterations), and none across an async hierarchy op:
+   there only tokens order (D39).
+5. When the other edges still order the two ends of a transfer, through a third op (a put, a copy
+   over its source, then the get, `@ends_ordered_through_copy` in `Test/Air/d81.mlir`), the
+   line-by-line program is correct (the put hands its data over, D81) but the async one deadlocks
+   without a buffer: the compiler must copy the source first, or reject the program.
 
-Consequences, in VeIR's tests: a get written before its put no longer deadlocks; puts sending more
-than the gets take deadlock (D75) rather than leaving elements in a buffer; a "write, then signal
-through a channel" written without `async` no longer orders the write before the reader, since the
-signal touches nothing the write does (`ranks.mlir`): with tokens it does.
+`Derive.lean` computes these edges (`IProgram.deriveOrder`) and keeps the order, not every edge:
+scanning back, a write by an op without `async`, in program order with every event `v` is, is
+itself ordered after what touched its elements earlier, so the scan stops there for those
+elements, except for the other ends of a transfer that write is; transfers of one subchannel and
+direction form a chain. `IProgram.deriveOrder_reach_iff` (`DeriveProof.lean`) proves the reduced
+edges reach exactly what every edge of the rule reaches. The instantiation does not apply it.
 
-`deriveOrder` keeps the order and not every edge: scanning back, a write by an op without `async`,
-in program order with every event `v` is, is itself ordered after what touched its elements
-earlier, so the scan stops there for those elements, except for the other ends of a transfer that
-write is. Transfers of one subchannel and direction form a chain. That keeps loops expressible by
-the loop template (`LoopTemplate`), whose edges join consecutive iterations.
-`IProgram.deriveOrder_reach_iff` (`DeriveProof.lean`) proves it keeps the order: the program's edges
-with the reduced ones reach exactly what they reach with every edge of the rule.
+Not yet checked: that a compiled program gives the line-by-line program's result. `air-veir run`
+computes both outcomes; comparing them over the corpus is the next step.
 
 ## D78. Phases of one herd (✅ 2026-12-10)
 

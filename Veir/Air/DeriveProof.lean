@@ -6,7 +6,7 @@ namespace Veir.Air
 
 @[expose] public section
 
-/-! # The reduction of D77's edges keeps the rule's order
+/-! # The reduction of D77's edges keeps the rule's order (D77: rules for an optimisation's order)
 
 `DeriveInput.edges` does not give every pair the rule orders (`DeriveInput.fullEdge`): scanning
 back, it stops at a covering write. `DeriveInput.reach_edges_iff` proves the two orders the same:

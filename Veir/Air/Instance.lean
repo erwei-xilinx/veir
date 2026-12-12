@@ -1228,6 +1228,13 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let indices := if indices₀.isEmpty && size.all (· == 1) then size.map fun _ => (0 : Int) else indices₀
   if !indices.isEmpty && indices.length != size.length then
     throw s!"{what}: {indices.length} index(es) on @{chan}, which has {size.length} dimension(s); what that names is not defined"
+  -- D83: a put names a subchannel within `size`; a get, a destination within `broadcast_shape`
+  -- (`size` without one). An index outside them names no subchannel.
+  let bcast := (← get).chanDecls[chan]!.broadcast
+  let bound := if isPut then size else bcast.getD size
+  for i in indices, b in bound, d in [0:indices.length] do
+    if i < 0 || i ≥ b then
+      throw s!"{what}: index {i} in dimension {d} of @{chan} is outside its {if isPut then "size" else "destinations"} {bound} (D83)"
   let some memref := groups[2]!.toList.head? | throw s!"{what}: no memref"
   let pre := if isPut then "src" else "dst"
   let arr (name : String) : IM (Array Int) :=

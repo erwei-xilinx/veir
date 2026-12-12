@@ -95,6 +95,7 @@ is wrong; the replacement is pending or recorded).
 | D78 | Herds of one name (`sym_name`) and one shape are phases of one herd, on the same cores (as mlir-air assumes, `AIRMiscPasses.cpp`: "different time phases of the same physical herd"). An L1 buffer allocated outside them and used only by them is one copy per core, kept from one phase to the next, when D72's conditions hold over all the phases (each copy written before it is read, in every execution); otherwise one buffer the cores share (D46). Phases not ordered by tokens race on a core's copy | ✅ 2026-12-10 (raised by the Gemma4 Triton-fused prefill: per-core state across prologue/body/epilogue herds) | `hierarchyInstance` (`IState.phaseCopies`: copies by buffer, herd name, sizes, point, segment and launch instance) | `Chan.scratch_irrelevant_of_killsOk` |
 | D81 | An op written without `async` runs line by line (D24, D35, D39, D45 again). A synchronous put completes when its data is handed to the channel: its elements are buffered, and later writes to its source do not change what is sent. A synchronous get completes when it has all its elements. A put from an async op is a rendezvous, its get sync or not; a broadcast from it meets every get at once (D29, D53). Elements of synchronous puts that no get takes are left in the channel: an error (D75). A front-end program must be correct under this reading; `air-dependency`, which runs non-conflicting ops in parallel, is an optimisation that must give the same result | ✅ 2026-12-10 (agreed with the author of the upstream draft: a synchronous put does not block; a launch-body get written before the segment that produces its data, as in test/xrt 30, is a bug) | `Veir.Air.Instance.pushEvent`, `IProgram.chanModel` (`buffered`) | `Chan.check_true`, `Chan.check_false` |
 | D82 | Tokens are the only order between events, for memory. A channel moves data from a put to its gets and orders nothing beyond its two ends: a get having completed does not order anything after the feeding put's reads (D36b withdrawn). Two events that touch a common element, one writing it, must be ordered by a token path (program order of synchronous ops included, D81), unless they are the two ends of one transfer, which the channel orders element by element (D36a). An op that needs a put to have read its source holds a token path to that put | ✅ 2026-12-10 (from the upstream-draft review: passes that reason over tokens and each op's own effects stay generic; mlir-air #2551's two bugs came from orders carried by channels) | `Veir.Air.TokRace` (`TokRaceFree`, `tokRaceFreeB`), `Exe/AirVeir.lean` (`raceLines`) | `TokRace.tokRaceFree_of_tokRaceFreeB` |
+| D83 | A channel op's indices name a subchannel that exists: each index of a put within the channel's `size`, each index of a get within its `broadcast_shape` (`size` when it has none). An index outside names no subchannel and the program is not valid AIR; it is refused, not run as a get no put feeds | ✅ 2026-12-12 ("A": out-of-range = invalid) | `channelInstance` | — |
 | D80 | `scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in any order, overlapping or one at a time (D27 said all at once). Run one at a time in an order, each iteration waits for the blocking ops of the iterations before it, so a program must complete in every such order: a blocking op that needs an event of another iteration of a loop it is in, or of another loop's iteration that in turn waits, deadlocks in some order. Concurrency is only `air.herd`'s and `air.segment`'s (D37) | ✅ 2026-12-10 (from the upstream-draft review: AIR's loops follow upstream's meaning) | `Veir.Air.Permute` (`serialize`, `Gss`, `gssOkB`), `Exe/AirVeir.lean` (`d80Lines`) | `Chan.d80_free`, `Chan.d80_free_chunked`, `Chan.d80_deadlock`, `Chan.d80_deadlock_chunked`, `Chan.serialize_completes` |
 
 ## D1. Blocking `air.wait_all` ✅
@@ -664,3 +665,18 @@ not deadlock in any order.
 
 Not covered: the loop template (`LoopTemplate`), used when a function cannot be instantiated.
 
+## D83. A channel op's indices must name a subchannel (✅ 2026-12-12)
+
+A put's indices lie within the channel's `size`; a get's within its `broadcast_shape`, or its
+`size` when it has none (a broadcast put feeds the destinations of that shape, D29). An index
+outside these names no subchannel. Such a program is not valid AIR, and `air-veir` refuses it with
+the op, the dimension and the bound, rather than running it as a get that no put feeds (which the
+channel model would report as a deadlock).
+
+Found in `programming_examples/flash_attention/kernel_fusion_based` (`attn_npu1.py`, `attn_npu2.py`,
+`attn_npu2_seqfirst.py`): each row `s` of the herd has its own channel `QK2L1_{s}` with
+`size=[H, 1, 1]` and `broadcast_shape=[H, 1, NQ]`, and its cores get at `[seg_x, ty, tx]`. For
+rows 1 to 3 the middle index is `ty` > 0, outside the broadcast shape. `air-to-aie` does not check a
+get's index on a broadcast channel and connects the channel's one put to all its gets, so the
+design runs on hardware; under D83 its gets should index `[seg_x, 0, tx]`. Test:
+`Test/Air/d83.mlir`.

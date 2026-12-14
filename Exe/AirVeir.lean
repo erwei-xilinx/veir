@@ -236,6 +236,13 @@ def kindName : EventKind → String
   | .issueBlocking => "air.channel.issue (sync)"
   | .decide => "control-flow decision"
 
+/-- An event as reports name it: its kind, and for a synchronous op the op itself (a call with its
+callee), so that two reported ops can be told apart. -/
+def eventName (ctx : IRContext OpCode) (e : Event) : String :=
+  if e.kind != .syncOp then kindName e.kind else
+    let n := opName ctx e.op
+    if n == "func.call" then s!"func.call @{(Aie.symProp ctx e.op "callee").getD "?"}" else n
+
 /-- Instantiate a function's events (Veir.Air.Instance), with the scalar arguments given. -/
 def extractOrThrow (ctx : IRContext OpCode) (func : OperationPtr) (scalars : List (Option Int) := []) :
     IO IProgram := do
@@ -449,7 +456,7 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       | .ok os => pure os
       | .error e => do IO.println s!"@{name}: not covered: {e}"; continue
     let (fps0, _) := ip.footprintsR ctx.raw
-    let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({kindName ip.prog.events[v]!.kind})"
+    let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({eventName ctx.raw ip.prog.events[v]!})"
     -- D52: one model per order of the puts no token orders; the program's executions are all of
     -- theirs.
     let mut lines : List String := []
@@ -833,7 +840,7 @@ def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name
       else throw e
   let (fps0, issues) := ip.footprintsR ctx
   let p := ip.prog
-  let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({kindName p.events[v]!.kind})"
+  let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({eventName ctx p.events[v]!})"
   -- Every verdict comes from the proven model (Veir.Air.ChanSem, ChanMem, ChanFast, ChanGlue).
   let mut reports : List RaceReport := []
   let mut chanLines : List String := []
@@ -1046,7 +1053,7 @@ def cmdFraming (args : Args) (file : String) : IO Bool := do
     let .ok ca := ip.analyzeChannels | IO.println s!"@{name}: not covered"; continue
     let .ok orders := ip.putOrders ca | IO.println s!"@{name}: not covered"; continue
     let (fps0, _) := ip.footprintsR ctx.raw
-    let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({kindName ip.prog.events[v]!.kind})"
+    let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({eventName ctx.raw ip.prog.events[v]!})"
     let mut labels := 0
     let mut issues : List String := []
     for o in orders do
@@ -1257,4 +1264,10 @@ def main (argv : List String) : IO UInt32 := do
         return 2
     catch e =>
       IO.eprintln s!"error: {e}"
+      -- A position out of range may come from data the function reads (D62): the arguments
+      -- hold placeholder contents unless --mem gives them.
+      let msg := toString e
+      if (msg.splitOn "is outside").length > 1 && (msg.splitOn "(D83)").length == 1 then
+        IO.eprintln "note: memref arguments not given with --mem hold 1000 · argument + element; \
+          if this position is computed from such data, give the contents the function expects"
       return 1

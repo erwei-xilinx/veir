@@ -44,4 +44,4 @@
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d47_herd_scratch.mlir 2>/dev/null | filecheck %s --check-prefix=SCRATCH
 // SCRATCH: @herd_scratch: 4 event(s), 2 buffer(s), 1 race(s)
 // SCRATCH-NEXT: D72: 1 buffer(s) outside a herd shared by its cores
-// SCRATCH:      race: WAW {{.*}} between finish of event 1 (iteration [0, 0]) (a synchronous op) and finish of event 2 (iteration [1, 0]) (a synchronous op)
+// SCRATCH:      race: WAW {{.*}} between finish of event 1 (iteration [0, 0]) (linalg.fill) and finish of event 2 (iteration [1, 0]) (linalg.fill)

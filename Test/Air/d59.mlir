@@ -31,7 +31,7 @@
 // SYNC: 'scf.for' (event 1 = 3). Every execution reads these values (proven, Chan.decision_readsRF)
 // RUN: not air-veir races --allow-unregistered-dialect --mem=0:3 %S/Inputs/d59_sync_bound_dep.mlir | filecheck %s --check-prefix=DEP
 // DEP: the value deciding 'scf.for' is not computed in the execution proposed for the part of the program before it
-// DEP: race: RAW on the results of an event element 0 between finish of event 0 (air.execute) and finish of event 1 (a synchronous op)
+// DEP: race: RAW on the results of an event element 0 between finish of event 0 (air.execute) and finish of event 1 (arith.index_cast)
 
 // Wrong input sizes are refused.
 // RUN: not air-veir races --allow-unregistered-dialect --mem=0:1,2 %S/Inputs/d59_device_bound.mlir 2>&1 | filecheck %s --check-prefix=SIZE

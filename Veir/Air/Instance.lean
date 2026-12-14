@@ -238,6 +238,13 @@ structure IState where
   noScratch : Bool := false
   /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
   scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
+  /-- D85: the `air.channel.issue`s of each issue id and launch instance, counted by a first
+  instantiation, for ops with `air.device_issue_count = 0`. -/
+  issueCounts : Std.HashMap (Nat × Option (Nat × List Int)) Nat := {}
+  /-- D85: `issueCounts` holds the counts (the second instantiation): an id it lacks ran none. -/
+  issueCounted : Bool := false
+  /-- D85: an op with `air.device_issue_count = 0` was met. -/
+  uncounted : Bool := false
 
 abbrev IM := StateT IState (Except String)
 
@@ -1282,8 +1289,13 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
     | some (.integerAttr i) => some i.value
     | _ => none
   let issueId := (attrOf "air.device_issue").map Int.toNat
-  let count := ((attrOf "air.device_issue_count").getD 1).toNat
-  if count == 0 then throw s!"{what}: air.device_issue_count = 0"
+  -- D85: a count of 0 is as many transfers as issues of its id run in its launch instance,
+  -- counted by a first instantiation (`instantiate`); until then, one.
+  let count₀ := ((attrOf "air.device_issue_count").getD 1).toNat
+  let count ← if count₀ != 0 then pure count₀ else do
+    modify fun st => { st with uncounted := true }
+    let st ← get
+    pure (st.issueCounts.getD (issueId.getD 0, st.launchInst) (if st.issueCounted then 0 else 1))
   let info : ChanInfo := { chan := chan, isPut := isPut, indices := indices, side := side,
                            padBefore := padBefore, padAfter := padAfter, dest := dest, issueId }
   -- D61: `air.refeed_count = N` on a put is N sends of its pattern, in order, as the loop
@@ -1840,9 +1852,10 @@ def branchOpNames : List String := ["scf.if", "affine.if", "scf.index_switch"]
 
 /-- Instantiate a function, with the given scalar arguments (others are unknown) and the values
 of event results decided so far (D59). -/
-def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
+partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
     (decisions : Std.HashMap ResultKey Int := {}) (sampleN : Option Nat := none)
-    (zeroLoops : List SymKey := []) (keepShared : List OperationPtr := []) (scratch := true) :
+    (zeroLoops : List SymKey := []) (keepShared : List OperationPtr := []) (scratch := true)
+    (issueCounts : Option (Std.HashMap (Nat × Option (Nat × List Int)) Nat) := none) :
     Except String IProgram := do
   let .func .func := func.getOpType! ctx
     | throw s!"expected a func.func, but got '{opName ctx func}'"
@@ -1882,7 +1895,8 @@ def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : Lis
           decls := decls.insert name { name, size, broadcast, type, refeed }
   let go : IM (Std.HashMap ValuePtr HVal × Array Nat) := do
     modify fun st => { st with chanDecls := decls, moduleOps := mops, decisions, sampleN, zeroLoops,
-                               keepShared, noScratch := !scratch, funcOps := nestedOps ctx func }
+                               keepShared, noScratch := !scratch, funcOps := nestedOps ctx func,
+                               issueCounts := issueCounts.getD {}, issueCounted := issueCounts.isSome }
     let mut env : Std.HashMap ValuePtr HVal := {}
     let mut argBufs := #[]
     let mut scalars := scalarArgs
@@ -1915,6 +1929,13 @@ def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : Lis
     let final ← walkOps ctx ops env []
     return (final, argBufs)
   let ((_, argBufs), st) ← go.run {}
+  -- D85: with the issues counted, instantiate again so that each uncounted op makes that many.
+  if st.uncounted && issueCounts.isNone then
+    let mut counts : Std.HashMap (Nat × Option (Nat × List Int)) Nat := {}
+    for (v, ii) in st.issues.toList do
+      let k := (ii.issueId, st.ctxs[v]!.launchInst)
+      counts := counts.insert k (counts.getD k 0 + 1)
+    return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops keepShared scratch (some counts)
   let prog : Program := { func, events := st.events, hostOps := #[] }
   return { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
            resultBufs := st.resultBufs, viewResults := st.viewResults, viewPos := st.viewPos,
@@ -2130,8 +2151,9 @@ def IProgram.bodyPositions (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) :
   return pos
 
 /-- D22b: an op whose effects stay within its memref operands' elements: a linalg op, or
-`memref.copy` (upstream semantics). -/
-def elementwiseOp (name : String) : Bool := name.startsWith "linalg."
+`memref.copy` (upstream semantics). D84: a `func.call`, whose callee reaches memory only through
+the memrefs it is passed, so only their elements; it reads and writes every one of them. -/
+def elementwiseOp (name : String) : Bool := name.startsWith "linalg." || name == "func.call"
 
 /-- The source and target of an op that copies element by element, in order (upstream
 semantics): `memref.copy`; `bufferization.to_tensor`, a snapshot of its buffer (D22c);

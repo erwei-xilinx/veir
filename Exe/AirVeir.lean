@@ -323,8 +323,13 @@ def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) 
     (partialOk : Bool := false) : IO (IProgram × Option String) := do
   let mut keep : List OperationPtr := []
   -- Each round keeps at least one more alloc shared, or ends.
-  for _ in [0:(nestedOps ctx func).size + 1] do
+  let timing := (← IO.getEnv "VEIR_TIMING").isSome
+  let t0 ← IO.monoMsNow
+  for round in [0:(nestedOps ctx func).size + 1] do
     let (ip, line) ← extractRunningOnce args ctx func scalars partialOk keep
+    if timing then
+      IO.eprintln s!"[timing] D72 round {round}: {ip.prog.events.size} events, \
+        {ip.scratchCopies.size} copies, {keep.length} kept shared: {(← IO.monoMsNow) - t0} ms"
     if ip.scratchCopies.isEmpty then
       let note := if keep.isEmpty then none else
         some s!"  D72: {keep.length} buffer(s) outside a herd shared by its cores: a copy per core \
@@ -827,7 +832,13 @@ Whether it is clean (no race, deadlock or error). -/
 def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name : String)
     (scalars : List (Option Int)) : IO Bool := do
   let mut clean := true
+  -- VEIR_TIMING=1: each phase's wall time on stderr.
+  let timing := (← IO.getEnv "VEIR_TIMING").isSome
+  let t0 ← IO.monoMsNow
+  let mark (what : String) : IO Unit := do
+    if timing then IO.eprintln s!"[timing] {what}: {(← IO.monoMsNow) - t0} ms"
   let res ← (extractRunning args ctx func scalars (partialOk := true)).toBaseIO
+  mark "extract"
   let (ip, dline) ← match res with
     | .ok r => pure r
     | .error e =>
@@ -839,6 +850,7 @@ def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name
         | none => throw e
       else throw e
   let (fps0, issues) := ip.footprintsR ctx
+  if timing then IO.eprintln s!"[timing] footprints ({fps0.size} events): {(← IO.monoMsNow) - t0} ms"
   let p := ip.prog
   let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({eventName ctx p.events[v]!})"
   -- Every verdict comes from the proven model (Veir.Air.ChanSem, ChanMem, ChanFast, ChanGlue).
@@ -847,6 +859,7 @@ def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name
   let ca ← match ip.analyzeChannels with
     | .ok ca => pure ca
     | .error e => throw (IO.userError s!"@{name}: {e}")
+  mark "channels"
   -- D33 and D37 come from the extraction; the rest from the proven channel model.
   chanLines := chanLines ++ ca.errors.map (s!"  error: " ++ describeEventPair eventAt ·)
   -- Offsets from scalar arguments not given: the whole buffer (D23).
@@ -867,7 +880,9 @@ def racesFunc (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (name
       match ip.chanModel ca o with
       | .error e => chanLines := chanLines ++ [s!"  error: not covered: {e}"]
       | .ok cm =>
+        mark "channel model"
         let ls := raceLines ctx ip ca cm fps0 eventAt
+        if timing then IO.eprintln s!"[timing] verdicts ({ls.length} lines): {(← IO.monoMsNow) - t0} ms"
         chanLines := chanLines ++ (if many then ls.map (· ++ s!" [puts in order {orderDesc o}]") else ls)
   let raceCount := reports.length + (chanLines.filter (·.startsWith "  race")).length
   IO.println s!"@{name}: {p.events.size} event(s), {ip.buffers.size} buffer(s), \

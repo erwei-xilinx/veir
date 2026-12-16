@@ -286,13 +286,20 @@ def IProgram.analyzeChannels (ip : IProgram) : Except String ChanAnalysis := do
   let mut eps : Std.HashMap Nat Endpoint := {}
   for v in [0:n] do
     if let some ep ← ip.endpoint v issueOf[v]? then eps := eps.insert v ep
-  -- D76: a channel whose endpoints are all inside segments has its own streams in each segment
-  -- instance.
+  -- D76: a channel whose endpoints are all inside one `air.segment` op has its own streams in
+  -- each instance of it. Endpoints in two segment ops (or one outside every segment) share the
+  -- streams of their launch instance, as the channel belongs to no single segment.
   let segOf (v : Nat) := ip.ctxs[v]!.segInst
-  let inSegments : Std.HashMap String Bool :=
-    eps.fold (fun m v ep => m.insert ep.chan (m.getD ep.chan true && (segOf v).isSome)) {}
+  let segOpOf (v : Nat) : Option OperationPtr := (segOf v).map fun (start, _) => p.events[start]!.op
+  let oneSegment : Std.HashMap String (Option OperationPtr) :=
+    eps.fold (fun m v ep =>
+      let here := segOpOf v
+      match m[ep.chan]? with
+      | none => m.insert ep.chan here
+      | some prev => m.insert ep.chan (if prev == here then prev else none)) {}
+  let inOneSegment (chan : String) : Bool := ((oneSegment[chan]?).bind id).isSome
   eps := eps.fold (fun m v ep =>
-    if inSegments.getD ep.chan false then m.insert v { ep with inst := segOf v } else m) eps
+    if inOneSegment ep.chan then m.insert v { ep with inst := segOf v } else m) eps
   let mut errors : List String := []
   -- D33: one subchannel, one direction, one launch instance (D56): totally ordered by tokens.
   let list := (List.range n).filterMap fun v => eps[v]?
@@ -310,7 +317,8 @@ def IProgram.analyzeChannels (ip : IProgram) : Except String ChanAnalysis := do
       if mine then continue
       if let some G := list.find? fun G => !G.isPut && G.chan == P.chan && G.slot == slot && G.inst != P.inst then
         if let (some (_, pi), some (_, gi)) := (P.inst, G.inst) then
-          errors := errors ++ [s!"@{G.chan}{G.slot}: event {P.event}'s put in air.launch instance {pi} feeds a slot only instance {gi} gets from (event {G.event}); each instance has its own streams and instances do not communicate (D37, D56)"]
+          let (kind, why) := if inOneSegment P.chan then ("air.segment", "D37, D76") else ("air.launch", "D37, D56")
+          errors := errors ++ [s!"@{G.chan}{G.slot}: event {P.event}'s put in {kind} instance {pi} feeds a slot only instance {gi} gets from (event {G.event}); each instance has its own streams and instances do not communicate ({why})"]
   return { endpoints := eps, errors, issueOf }
 
 end

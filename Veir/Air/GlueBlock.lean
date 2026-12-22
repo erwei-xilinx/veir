@@ -303,6 +303,313 @@ theorem blockRFp_cov (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : 
       simp only [List.map_flatMap, List.mem_flatMap, List.mem_range]
       exact ⟨j, hj, by simpa [Chan.blen] using hb⟩
 
+/-! ### The chunk condition, from the blocks -/
+
+theorem mem_of_mem_dedupBK {l : List (Nat × Bool)} {x : Nat × Bool} (h : x ∈ Chan.dedupBK l) : x ∈ l := by
+  suffices H : ∀ (l acc : List (Nat × Bool)), x ∈ l.foldl (fun acc x => if acc.contains x then acc else x :: acc) acc →
+      x ∈ acc ∨ x ∈ l from (H l [] h).resolve_left (by simp)
+  intro l
+  induction l with
+  | nil => intro acc h; exact Or.inl h
+  | cons y ys ih =>
+    intro acc h
+    rcases ih _ h with h | h
+    · dsimp only at h
+      split at h
+      · exact Or.inl h
+      · rcases List.mem_cons.mp h with rfl | h
+        · exact Or.inr List.mem_cons_self
+        · exact Or.inl h
+    · exact Or.inr (List.mem_cons_of_mem _ h)
+
+/-- A chunked label's members, by block: one for an event's labels, a block's length else. -/
+def bwidth (bs : Array Chan.Block) : Chan.Label → Nat
+  | .start _ | .finish _ => 1
+  | .read c | .push c | .pull c _ | .xfer c => Chan.blen bs c
+
+theorem width_chunkingOf (bs : Array Chan.Block) (X : Chan.Label) :
+    Chan.width (Chan.chunkingOf bs) X = bwidth bs X := by
+  have hlen (c : Nat) : (Chan.chunkingOf bs).len c = Chan.blen bs c := by
+    by_cases hc : c < bs.size
+    · exact Chan.chunkingOf_len hc
+    · simp [Chan.Chunking.len, Chan.chunkingOf, hc, Chan.blen]; rfl
+  cases X <;> simp [Chan.width, bwidth, hlen]
+
+/-- **A member's footprint is inside its block's**, for any member of a block (also one whose
+label does not fire, as `Chan.condBR` asks of every member). -/
+theorem cov_member (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    (h : cm.blocksSaneB = true) (X : Chan.Label) {a : Nat} (ha : a < bwidth cm.blocks X) :
+    ∀ acc ∈ ip.labelRFp ca cm r0 (Chan.memL (Chan.chunkingOf cm.blocks) X a),
+      ∃ b ∈ (ip.blockRFp ca cm r0 X).map RAcc.toAccess, Chan.Covers acc.toAccess b := by
+  intro acc hacc
+  have hm (c : Nat) (hc : c < cm.blocks.size) : cm.bmeta[c]? = some cm.bmeta[c]! := cm.member_meta h hc
+  have hbl (c : Nat) (hc : c < cm.blocks.size) : cm.blocks[c]? = some cm.blocks[c]! := by simp [hc]
+  -- A block beyond the last has no members.
+  have hcs (c : Nat) (hc : a < Chan.blen cm.blocks c) : c < cm.blocks.size := by
+    by_cases hn : c < cm.blocks.size
+    · exact hn
+    · exfalso
+      have : Chan.blen cm.blocks c = 0 := by simp [Chan.blen, hn]; rfl
+      omega
+  cases X with
+  | start v => simp only [Chan.memL] at hacc; exact covered_of_mem (by simpa [IProgram.blockRFp] using hacc)
+  | finish v => simp only [Chan.memL] at hacc; exact covered_of_mem (by simpa [IProgram.blockRFp] using hacc)
+  | read c =>
+    simp only [bwidth] at ha
+    have hc := hcs c ha
+    simp only [Chan.memL, Chan.chunkingOf_mem hc ha] at hacc
+    exact cov_read ip ca cm r0 h hc ha acc hacc
+  | push c => simp [Chan.memL, IProgram.labelRFp] at hacc
+  | pull c j =>
+    simp only [bwidth] at ha
+    have hc := hcs c ha
+    simp only [Chan.memL, Chan.chunkingOf_mem hc ha, IProgram.labelRFp, List.mem_cons] at hacc
+    simp only [IProgram.blockRFp, hm c hc, hbl c hc, cm.start_member h hc, List.map_cons, List.mem_cons]
+    rcases hacc with rfl | hd
+    · exact ⟨_, Or.inl rfl, by
+        have := covers_slot (buf := ip.slotBuf) (kind := .read) (lo := (Chan.bstart cm.blocks c : Int)) ha
+        simpa [Chan.blen] using this⟩
+    · obtain ⟨b, hb, hcov⟩ := cov_dst ip cm h hc ha j acc hd
+      exact ⟨b, Or.inr (by simpa [Chan.blen] using hb), hcov⟩
+  | xfer c =>
+    simp only [bwidth] at ha
+    have hc := hcs c ha
+    simp only [Chan.memL, Chan.chunkingOf_mem hc ha, IProgram.labelRFp, List.mem_cons,
+      List.mem_flatMap, List.mem_range] at hacc
+    simp only [IProgram.blockRFp, hm c hc, hbl c hc, cm.start_member h hc, List.map_cons, List.mem_cons]
+    rcases hacc with rfl | ⟨j, hj, hd⟩
+    · exact ⟨_, Or.inl rfl, by
+        have := covers_slot (buf := ip.slotBuf) (kind := .read) (lo := (Chan.bstart cm.blocks c : Int)) ha
+        simpa [Chan.blen] using this⟩
+    · obtain ⟨b, hb, hcov⟩ := cov_dst ip cm h hc ha j acc hd
+      refine ⟨b, Or.inr ?_, hcov⟩
+      have hn : cm.nDsts (Chan.bstart cm.blocks c + a) = cm.bmeta[c]!.dsts.length := by
+        simp [ChanModel.nDsts, cm.blockAt_member h hc ha]
+      rw [hn] at hj
+      simp only [List.map_flatMap, List.mem_flatMap, List.mem_range]
+      exact ⟨j, hj, by simpa [Chan.blen] using hb⟩
+
+/-- Every block's ends name buffers of the program (not the slot or result buffers). -/
+def ChanModel.sidesRealB (cm : ChanModel) (n : Nat) : Bool :=
+  cm.bmeta.all fun m => m.src.all (·.buf < n) && m.dsts.all fun d => d.all (·.buf < n)
+
+theorem ChanModel.blockAt_real {cm : ChanModel} {n k : Nat} (h : cm.sidesRealB n = true)
+    {m : BlockMeta} {a : Nat} (hb : cm.blockAt k = some (m, a)) :
+    m.src.all (·.buf < n) = true ∧ m.dsts.all (fun d => d.all (·.buf < n)) = true := by
+  simp only [blockAt, Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq] at hb
+  obtain ⟨⟨c, a'⟩, -, m', hm', rfl, -⟩ := hb
+  simp only [sidesRealB, Array.all_eq_true] at h
+  have hc : c < cm.bmeta.size := by
+    by_cases hc : c < cm.bmeta.size
+    · exact hc
+    · simp [hc] at hm'
+  have := h c hc
+  simp only [Bool.and_eq_true] at this
+  have hm'' : cm.bmeta[c] = m' := by simpa [hc] using hm'
+  rw [hm''] at this
+  exact this
+
+theorem ChanModel.srcLoc_real {cm : ChanModel} {n k b : Nat} {q : Int} (h : cm.sidesRealB n = true)
+    (hl : cm.srcLocAt k = some (b, q)) : b < n := by
+  simp only [srcLocAt, Option.bind_eq_some_iff] at hl
+  obtain ⟨⟨m, a⟩, hb, sd, hsd, hloc⟩ := hl
+  have := (cm.blockAt_real h hb).1
+  rw [hsd] at this
+  simp only [SideInfo.locAt, Option.map_eq_some_iff, Prod.mk.injEq] at hloc
+  obtain ⟨_, _, rfl, _⟩ := hloc
+  simpa using this
+
+theorem ChanModel.dstAt_real {cm : ChanModel} {n k i b : Nat} {q : Int} (h : cm.sidesRealB n = true)
+    (hl : cm.dstAt k i = some (b, q)) : b < n := by
+  simp only [dstAt, Option.bind_eq_some_iff] at hl
+  obtain ⟨⟨m, a⟩, hb, sd, hsd, hloc⟩ := hl
+  have := (cm.blockAt_real h hb).2
+  simp only [List.all_eq_true] at this
+  have hmem : (m.dsts[i]?) = some (some sd) := by
+    cases hh : m.dsts[i]? with
+    | none => simp [hh] at hsd
+    | some o => simp [hh] at hsd; rw [hsd]
+  have := this (some sd) (List.mem_of_getElem? hmem)
+  simp only [SideInfo.locAt, Option.map_eq_some_iff, Prod.mk.injEq] at hloc
+  obtain ⟨_, _, rfl, _⟩ := hloc
+  simpa using this
+
+theorem slotBuf_ne_resultBuf (ip : IProgram) : ip.resultBuf ≠ ip.slotBuf := by
+  simp [IProgram.resultBuf, IProgram.slotBuf]
+
+theorem dynReads_buf (ip : IProgram) {dyn : List (HVal × Int)} {acc : RAcc}
+    (h : acc ∈ dyn.filterMap fun (h, _) => match h with
+      | .result e _ => some (⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩ : RAcc)
+      | _ => none) : acc.buf = ip.resultBuf := by
+  obtain ⟨⟨hv, n⟩, -, heq⟩ := List.mem_filterMap.mp h
+  revert heq; cases hv <;> simp <;> intro h <;> subst h <;> rfl
+
+/-- At a destination end, nothing is in the slot buffer. -/
+theorem dstAccess_not_slot (ip : IProgram) (cm : ChanModel) (hr : cm.sidesRealB ip.buffers.size = true)
+    {k i : Nat} : ∀ acc ∈ cm.dstAccessR ip k i, acc.buf ≠ ip.slotBuf := by
+  intro acc hacc
+  simp only [ChanModel.dstAccessR] at hacc
+  have hne := slotBuf_ne_resultBuf ip
+  cases hd : cm.dstAt k i with
+  | none => simp [hd] at hacc
+  | some bq =>
+    obtain ⟨b, q⟩ := bq
+    have hb : b ≠ ip.slotBuf := by have := cm.dstAt_real hr hd; simp [IProgram.slotBuf]; omega
+    cases hs : cm.dstShiftAt k i with
+    | some iss =>
+      simp only [hd, hs, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hacc
+      rcases hacc with ((rfl | rfl) | rfl) | hdr
+      · exact hb
+      · exact hb
+      · exact hne
+      · rw [dynReads_buf ip hdr]; exact hne
+    | none =>
+      by_cases hdy : (cm.dstDynAt k i).isEmpty
+      · simp only [hd, hs, hdy, ↓reduceIte, List.mem_singleton] at hacc; subst hacc; exact hb
+      · simp only [hd, hs, hdy, Bool.false_eq_true, ↓reduceIte, List.mem_append, List.mem_cons,
+          List.not_mem_nil, or_false] at hacc
+        rcases hacc with (rfl | rfl) | hdr
+        · exact hb
+        · exact hb
+        · rw [dynReads_buf ip hdr]; exact hne
+
+/-- **An element's label touches the slot buffer only at its own element.** -/
+theorem slot_only (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    (hr : cm.sidesRealB ip.buffers.size = true) (x : Chan.Label) (hx : (Chan.elemOf x).isSome = true) :
+    ∀ acc ∈ ip.labelRFp ca cm r0 x, acc.buf != ip.slotBuf ||
+      acc.ranges.all fun r => r.1 == Chan.elemPos x && r.2 == r.1 + 1 := by
+  intro acc hacc
+  have hne := slotBuf_ne_resultBuf ip
+  have own (k : Nat) (h : acc = ⟨ip.slotBuf, acc.kind, [(Int.ofNat k, Int.ofNat k + 1)]⟩)
+      (hk : Chan.elemPos x = Int.ofNat k) :
+      (acc.buf != ip.slotBuf || acc.ranges.all fun r => r.1 == Chan.elemPos x && r.2 == r.1 + 1) = true := by
+    rw [h]; simp [hk]
+  have other (h : acc.buf ≠ ip.slotBuf) :
+      (acc.buf != ip.slotBuf || acc.ranges.all fun r => r.1 == Chan.elemPos x && r.2 == r.1 + 1) = true := by
+    simp [h]
+  cases x with
+  | start v => simp [Chan.elemOf] at hx
+  | finish v => simp [Chan.elemOf] at hx
+  | push k => simp [IProgram.labelRFp] at hacc
+  | read k =>
+    simp only [IProgram.labelRFp] at hacc
+    cases hl : cm.srcLocAt k with
+    | none => simp only [hl, List.mem_singleton] at hacc; exact own k (by rw [hacc]) rfl
+    | some bq =>
+      obtain ⟨b, q⟩ := bq
+      have hb : b ≠ ip.slotBuf := by have := cm.srcLoc_real hr hl; simp [IProgram.slotBuf]; omega
+      cases hs : cm.srcShiftAt k with
+      | some i =>
+        simp only [hl, hs, List.cons_append, List.mem_cons] at hacc
+        rcases hacc with rfl | rfl | rfl | hdr
+        · exact own k rfl rfl
+        · exact other hb
+        · exact other hne
+        · apply other
+          obtain ⟨⟨hv, n⟩, -, heq⟩ := List.mem_filterMap.mp hdr
+          revert heq; cases hv <;> simp <;> intro h <;> subst h <;> exact hne
+      | none =>
+        by_cases hd : (cm.srcDynAt k).isEmpty
+        · simp only [hl, hs, hd, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hacc
+          rcases hacc with rfl | rfl
+          · exact own k rfl rfl
+          · exact other hb
+        · simp only [hl, hs, hd, Bool.false_eq_true, ↓reduceIte, List.cons_append, List.mem_cons] at hacc
+          rcases hacc with rfl | rfl | hdr
+          · exact own k rfl rfl
+          · exact other hb
+          · apply other
+            obtain ⟨⟨hv, n⟩, -, heq⟩ := List.mem_filterMap.mp hdr
+            revert heq; cases hv <;> simp <;> intro h <;> subst h <;> exact hne
+  | pull k i =>
+    simp only [IProgram.labelRFp, List.mem_cons] at hacc
+    rcases hacc with rfl | hd
+    · exact own k rfl rfl
+    · exact other (dstAccess_not_slot ip cm hr acc hd)
+  | xfer k =>
+    simp only [IProgram.labelRFp, List.mem_cons, List.mem_flatMap, List.mem_range] at hacc
+    rcases hacc with rfl | ⟨j, -, hd⟩
+    · exact own k rfl rfl
+    · exact other (dstAccess_not_slot ip cm hr acc hd)
+
+/-- What a chunked label touches beside the slot buffer, as (buffer, writes), from its block. -/
+def IProgram.blockKinds (ip : IProgram) (bfp : Chan.RFp) (X : Chan.Label) : List (Nat × Bool) :=
+  Chan.dedupBK ((bfp X).filterMap fun acc =>
+    if acc.buf = ip.slotBuf then none else some (acc.buf, acc.kind == .write))
+
+/-- The chunk condition, decided on the blocks (`condBR_of_blocks`): a label and its sources
+touch no common buffer but to read it, beside the slot buffer. -/
+def IProgram.blockCondB (ip : IProgram) (bs : Array Chan.Block) (bfp : Chan.RFp) (tc : List Chan.Label) :
+    Bool :=
+  tc.all fun T => (Chan.sources T).all fun X =>
+    decide (bwidth bs T ≤ 1) ||
+      let bt := ip.blockKinds bfp T
+      (ip.blockKinds bfp X).all fun (b, w) => bt.all fun (b', w') => b != b' || (!w && !w')
+
+/-- A member's (buffer, writes) beside the slot has its block's, writing if it does. -/
+theorem kinds_dominated (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    (h : cm.blocksSaneB = true) (X : Chan.Label) {b : Nat} {w : Bool}
+    (hm : (b, w) ∈ Chan.bufKindsR (Chan.chunkingOf cm.blocks) (ip.labelRFp ca cm r0) ip.slotBuf X) :
+    ∃ W, (b, W) ∈ ip.blockKinds (ip.blockRFp ca cm r0) X ∧ (w = true → W = true) := by
+  have hm' := mem_of_mem_dedupBK hm
+  simp only [List.mem_flatMap, List.mem_range, List.mem_filterMap] at hm'
+  obtain ⟨a, ha, acc, hacc, hk⟩ := hm'
+  split at hk
+  · cases hk
+  · rename_i hns
+    simp only [Option.some.injEq, Prod.mk.injEq] at hk
+    obtain ⟨rfl, rfl⟩ := hk
+    rw [width_chunkingOf] at ha
+    obtain ⟨B, hB, hcov⟩ := cov_member ip ca cm r0 h X ha acc hacc
+    obtain ⟨Bacc, hBacc, rfl⟩ := List.mem_map.mp hB
+    obtain ⟨hbuf, hkind, -⟩ := hcov
+    simp only [RAcc.toAccess] at hbuf hkind
+    refine ⟨Bacc.kind == .write, Chan.mem_dedupBK (List.mem_filterMap.mpr ⟨Bacc, hBacc, ?_⟩), ?_⟩
+    · rw [← hbuf]; simp [hns]
+    · intro hw; simp at hw; simp [hkind hw]
+
+/-- **The chunk condition, from the blocks.** -/
+theorem condBR_of_blocks (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    (h : cm.blocksSaneB = true) (hr : cm.sidesRealB ip.buffers.size = true) {tc : List Chan.Label}
+    (hc : ip.blockCondB cm.blocks (ip.blockRFp ca cm r0) tc = true) :
+    Chan.condBR (Chan.chunkingOf cm.blocks) (ip.labelRFp ca cm r0) ip.slotBuf tc = true := by
+  simp only [IProgram.blockCondB, List.all_eq_true] at hc
+  simp only [Chan.condBR, List.all_eq_true]
+  intro T hT X hX
+  have hTX := hc T hT X hX
+  rw [width_chunkingOf]
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at hTX ⊢
+  rcases hTX with hw | hk
+  · exact Or.inl hw
+  · right
+    -- The labels a source and its label stand for are elements' labels.
+    have elemX : (Chan.elemOf X).isSome = true := by
+      cases T <;> simp [Chan.sources] at hX <;> rcases hX with rfl | rfl <;> simp [Chan.elemOf]
+    have elemT : (Chan.elemOf T).isSome = true := by
+      cases T <;> simp [Chan.sources] at hX ⊢ <;> simp [Chan.elemOf]
+    have own (Y : Chan.Label) (hY : (Chan.elemOf Y).isSome = true) :
+        Chan.slotOwnBR (Chan.chunkingOf cm.blocks) (ip.labelRFp ca cm r0) ip.slotBuf Y = true := by
+      simp only [Chan.slotOwnBR, List.all_eq_true, List.mem_range]
+      intro a _ acc hacc
+      have hm : (Chan.elemOf (Chan.memL (Chan.chunkingOf cm.blocks) Y a)).isSome = true := by
+        cases Y <;> simp [Chan.elemOf, Chan.memL] at hY ⊢
+      have := slot_only ip ca cm r0 hr _ hm acc hacc
+      simpa using this
+    rw [own X elemX, own T elemT, Bool.true_and, Bool.true_and]
+    simp only [List.all_eq_true, Bool.or_eq_true, bne_iff_ne, ne_eq, Bool.and_eq_true,
+      Bool.not_eq_true'] at hk ⊢
+    intro p1 hp1 p2 hp2
+    obtain ⟨b, w⟩ := p1
+    obtain ⟨b', w'⟩ := p2
+    obtain ⟨W, hW, hwW⟩ := kinds_dominated ip ca cm r0 h X hp1
+    obtain ⟨W', hW', hwW'⟩ := kinds_dominated ip ca cm r0 h T hp2
+    rcases hk (b, W) hW (b', W') hW' with hne | ⟨h1, h2⟩
+    · exact Or.inl hne
+    · right
+      constructor
+      · cases w <;> simp_all
+      · cases w' <;> simp_all
+
 end
 
 end Veir.Air

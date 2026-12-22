@@ -36,56 +36,83 @@ program's executions are those of all of them.
 Not covered yet, and refused: a slot fed both by a broadcast put and by other puts.
 -/
 
+/-- One end of a block: the buffer, its pattern, and the pattern index of the block's first
+member; the issue (D54) and the computed offsets (D23) that shift it. -/
+structure SideInfo where
+  buf : Nat
+  pat : PosSrc
+  j0 : Nat
+  shift : Option Nat := none
+  dyn : List (HVal × Int) := []
+deriving Inhabited
+
+/-- Where member `a` of the block lies, at this end. -/
+def SideInfo.locAt (sd : SideInfo) (a : Nat) : Option (Nat × Int) :=
+  (sd.pat.posOf (sd.j0 + a)).map (sd.buf, ·)
+
+/-- What a block's members share beyond its `Chan.Block`: its stream, the position of its first
+member there, and its ends. -/
+structure BlockMeta where
+  name : String
+  pos0 : Nat
+  src : Option SideInfo
+  /-- The buffer its put reads (for a padded zero's type). -/
+  srcBuf : Nat
+  dsts : List (Option SideInfo)
+deriving Inhabited
+
+/-- The channel model, by blocks (phase 1b): the element program is `Chan.expand blocks graph`,
+built only when asked for (`prog`). -/
 structure ChanModel where
-  prog : Chan.Prog
-  /-- Per element: its put event and the index in that put's stream. -/
-  srcOf : Array (Option (Nat × Nat))
-  /-- Per element, per slot: its get event there and the index among that get's received
-  positions. -/
-  dstOf : Array (List (Option (Nat × Nat)))
-  /-- Per element: its stream's slots, for messages. -/
-  slotName : Array String
-  /-- Per element: its position in its stream. -/
-  pos : Array Nat
-  /-- Per element: the location it is read from (`none`: a padded zero), and the buffer it comes
-  from (for the zero's type). -/
-  srcLoc : Array (Option (Nat × Int)) := #[]
-  srcBuf : Array Nat := #[]
-  /-- Per element, per slot: the location it is written to. -/
-  dstLoc : Array (List (Option (Nat × Int))) := #[]
+  graph : DepGraph
+  blocks : Array Chan.Block
+  bmeta : Array BlockMeta
+  /-- Each block's first element (`Chan.startsArr`). -/
+  starts : Array Nat
+  elemsT : Thunk (Array Chan.Elem)
   /-- DMAs whose transfer is modelled element by element (`IProgram.staticDma`). -/
   dmaEvents : Std.HashSet Nat := {}
-  /-- D54: per element, the issue whose run-time offset shifts its source; per slot, its
-  destination. -/
-  srcShift : Array (Option Nat) := #[]
-  dstShift : Array (List (Option Nat)) := #[]
-  /-- D23: per element, offsets computed by events that shift its source; per slot, its
-  destination. -/
-  srcDyn : Array (List (HVal × Int)) := #[]
-  dstDyn : Array (List (List (HVal × Int))) := #[]
   /-- The buffer number of the values in flight (`IProgram.slotBuf`). -/
   slotBuf : Nat := 0
+
+/-- The element program (`Chan.expand`, `Chan.expandFrom_zero`). -/
+def ChanModel.prog (cm : ChanModel) : Chan.Prog := ⟨cm.graph, cm.elemsT.get⟩
+
+/-- Element `k`'s block, and its index there (`Chan.blockOf_member`). -/
+def ChanModel.blockAt (cm : ChanModel) (k : Nat) : Option (BlockMeta × Nat) :=
+  (Chan.blockOf cm.starts cm.blocks.size k).bind fun (c, a) => cm.bmeta[c]?.map (·, a)
 
 /-! Element `k`'s data. The rest of the glue and its proofs read the model through these. -/
 
 /-- Where element `k` is read from (`none`: a padded zero, or no put). -/
-def ChanModel.srcLocAt (cm : ChanModel) (k : Nat) : Option (Nat × Int) := (cm.srcLoc[k]?).join
+def ChanModel.srcLocAt (cm : ChanModel) (k : Nat) : Option (Nat × Int) :=
+  (cm.blockAt k).bind fun (m, a) => m.src.bind (·.locAt a)
 /-- The buffer element `k`'s put reads (for a padded zero's type). -/
-def ChanModel.srcBufAt (cm : ChanModel) (k : Nat) : Nat := cm.srcBuf[k]!
+def ChanModel.srcBufAt (cm : ChanModel) (k : Nat) : Nat :=
+  ((cm.blockAt k).map (·.1.srcBuf)).getD 0
 /-- D54: the issue whose run-time offset shifts element `k`'s source. -/
-def ChanModel.srcShiftAt (cm : ChanModel) (k : Nat) : Option Nat := (cm.srcShift[k]?).join
+def ChanModel.srcShiftAt (cm : ChanModel) (k : Nat) : Option Nat :=
+  (cm.blockAt k).bind fun (m, _) => m.src.bind (·.shift)
 /-- D23: offsets computed by events that shift element `k`'s source. -/
-def ChanModel.srcDynAt (cm : ChanModel) (k : Nat) : List (HVal × Int) := (cm.srcDyn[k]?).getD []
+def ChanModel.srcDynAt (cm : ChanModel) (k : Nat) : List (HVal × Int) :=
+  ((cm.blockAt k).bind fun (m, _) => m.src.map (·.dyn)).getD []
 /-- Where element `k` lands, per slot. -/
-def ChanModel.dstLocsAt (cm : ChanModel) (k : Nat) : List (Option (Nat × Int)) := (cm.dstLoc[k]?).getD []
+def ChanModel.dstLocsAt (cm : ChanModel) (k : Nat) : List (Option (Nat × Int)) :=
+  match cm.blockAt k with
+  | some (m, a) => m.dsts.map (·.bind (·.locAt a))
+  | none => []
 /-- How many slots element `k` has. -/
-def ChanModel.nDsts (cm : ChanModel) (k : Nat) : Nat := (cm.dstLoc[k]?.map (·.length)).getD 0
+def ChanModel.nDsts (cm : ChanModel) (k : Nat) : Nat :=
+  ((cm.blockAt k).map (·.1.dsts.length)).getD 0
 /-- D23: offsets computed by events that shift element `k`'s destination at slot `i`. -/
-def ChanModel.dstDynAt (cm : ChanModel) (k i : Nat) : List (HVal × Int) := (cm.dstDyn[k]? >>= (·[i]?)).getD []
+def ChanModel.dstDynAt (cm : ChanModel) (k i : Nat) : List (HVal × Int) :=
+  ((cm.blockAt k).bind fun (m, _) => (m.dsts[i]?).join.map (·.dyn)).getD []
 /-- Element `k`'s position in its stream. -/
-def ChanModel.posAt (cm : ChanModel) (k : Nat) : Nat := cm.pos[k]!
+def ChanModel.posAt (cm : ChanModel) (k : Nat) : Nat :=
+  ((cm.blockAt k).map fun (m, a) => m.pos0 + a).getD 0
 /-- Element `k`'s stream, for messages. -/
-def ChanModel.slotNameAt (cm : ChanModel) (k : Nat) : String := cm.slotName[k]!
+def ChanModel.slotNameAt (cm : ChanModel) (k : Nat) : String :=
+  ((cm.blockAt k).map (·.1.name)).getD ""
 
 /-- The streams of a program: the slots a put feeds together (one, or a broadcast's), and slots
 only gets read. -/
@@ -137,27 +164,19 @@ def IProgram.putOrders (ip : IProgram) (ca : ChanAnalysis) (limit : Nat := 64) :
       throw s!"more than {limit} orders of puts across the program's streams (D52); too many to check one by one"
   return choices
 
-/-- The ends of one stream, in stream order: each end, the stream position of its first element,
-and its elements. From cursor `c`, the first end whose run reaches past position `m`. Ends cover
-consecutive runs, so for increasing `m` the cursor only moves forward. -/
-def endCursor (ends : Array (Endpoint × Nat × Nat)) (c m : Nat) : Nat := Id.run do
-  let mut c := c
-  while h : c < ends.size do
-    let (_, s, n) := ends[c]
-    if m < s + n then break
-    c := c + 1
-  return c
-
-/-- The end at cursor `c`, if it covers position `m`: the end `find?` on `s ≤ m < s + count` gives. -/
-def endAt? (ends : Array (Endpoint × Nat × Nat)) (c m : Nat) :
-    Option (Endpoint × Nat × Nat) :=
-  match ends[c]? with
-  | some e@(_, s, _) => if s ≤ m then some e else none
-  | none => none
-
 /-- The most elements the element model is built for: past it, building it and checking it take
 minutes and gigabytes, so the function is refused at once (as `maxEvents`). -/
 def maxElems : Nat := 4000000
+
+/-- Where a block of a segment starts: at the segment's start, and, when members join (buffered,
+or with slots), at every member that reads the buffer it writes (it would break the chunk
+condition), else at every member. `self j`: member `j` of the segment reads where it writes. -/
+def blockStarts (len : Nat) (joinable : Bool) (self : Option (Nat → Bool)) : List Nat :=
+  if len == 0 then [] else
+  if !joinable then List.range len else
+  match self with
+  | none => [0]
+  | some f => 0 :: ((List.range' 1 (len - 1)).filter f)
 
 def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     (putOrder : List (StreamKey × List Nat) := []) : Except String ChanModel := do
@@ -172,18 +191,28 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     for (c', fs', i') in streams do
       if c == c' && i == i' && fs != fs' && fs.any fs'.contains then
         throw s!"@{c}: slot(s) fed both as {fs} and as {fs'}; mixing broadcast and other puts on one slot is not in the proven channel model yet"
-  let mut elems : Array Chan.Elem := #[]
-  let mut srcOf : Array (Option (Nat × Nat)) := #[]
-  let mut dstOf : Array (List (Option (Nat × Nat))) := #[]
-  let mut slotName : Array String := #[]
-  let mut pos : Array Nat := #[]
-  let mut srcLoc : Array (Option (Nat × Int)) := #[]
-  let mut srcBuf : Array Nat := #[]
-  let mut dstLoc : Array (List (Option (Nat × Int))) := #[]
-  let mut srcShift : Array (Option Nat) := #[]
-  let mut dstShift : Array (List (Option Nat)) := #[]
-  let mut srcDyn : Array (List (HVal × Int)) := #[]
-  let mut dstDyn : Array (List (List (HVal × Int))) := #[]
+  let mut blocks : Array Chan.Block := #[]
+  let mut bm : Array BlockMeta := #[]
+  let mut nElems := 0
+  -- Pushes the blocks of a segment of a stream: members `[0, len)` from stream position `pos0`.
+  let pushSeg (blocks : Array Chan.Block) (bm : Array BlockMeta) (first : Bool) (pos0 len : Nat)
+      (src : Option Nat) (dsts : List (Option Nat)) (buffered : Bool) (name : String)
+      (srcSide : Option SideInfo) (srcBuf : Nat) (dstSides : List (Option SideInfo)) :
+      Array Chan.Block × Array BlockMeta := Id.run do
+    let dstBufs := dstSides.filterMap (·.map (·.buf))
+    let self : Option (Nat → Bool) := match srcSide with
+      | some sd => if dstBufs.contains sd.buf then some fun j => (sd.pat.posOf (sd.j0 + j)).isSome else none
+      | none => none
+    let starts := blockStarts len (buffered || !dsts.isEmpty) self
+    let ends := starts.tail ++ [len]
+    let mut blocks := blocks
+    let mut bm := bm
+    for cs in starts, ce in ends do
+      let prev := if first && cs == 0 then none else some (blocks.size - 1)
+      blocks := blocks.push ⟨src, dsts, buffered, prev, ce - cs⟩
+      let shiftSide (o : Option SideInfo) := o.map fun sd => { sd with j0 := sd.j0 + cs }
+      bm := bm.push ⟨name, pos0 + cs, shiftSide srcSide, srcBuf, dstSides.map shiftSide⟩
+    return (blocks, bm)
   for (chan, slots, inst) in streams do
     let puts0 := list.filter fun ep => ep.isPut && ep.chan == chan && ep.feeds == slots && ep.inst == inst
     let name := if slots.length == 1 then s!"@{chan}{slots.head!}" else s!"@{chan} broadcast to {slots}"
@@ -195,8 +224,7 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     for (a, b) in puts.zip puts.tail do
       if !g.reachFast rows a.event b.event && (putOrder.lookup (chan, slots, inst)).isNone then
         throw s!"{name}: puts of events {a.event} and {b.event} feed it with no token path between them; choose an order (D52, putOrders)"
-    -- Each end's elements as an array, its first position in the stream, and its count, once:
-    -- the element loop below then walks them with a cursor instead of searching.
+    -- Each end, its first position in the stream, and its count.
     let mut pr : Array (Endpoint × Nat × Nat) := #[]
     let mut ps := 0
     for ep in puts do
@@ -217,67 +245,51 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         gs := gs + n
       grs := grs.push (gr, gs)
     let total := grs.foldl (fun acc (_, gs) => max acc gs) ps
-    if elems.size + total > maxElems then
+    if nElems + total > maxElems then
       throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
-    let first := elems.size
-    let mut pc := 0
-    let mut gcs : Array Nat := grs.map fun _ => 0
-    for m in [0:total] do
-      pc := endCursor pr pc m
-      let src := endAt? pr pc m
-      let mut dsts : List (Option (Endpoint × Nat × Nat)) := []
-      for j in [0:grs.size] do
-        let gr := grs[j]!.1
-        let c := endCursor gr gcs[j]! m
-        gcs := gcs.set! j c
-        dsts := dsts ++ [endAt? gr c m]
+    nElems := nElems + total
+    -- Segments: where the put and every slot's get stay the same.
+    let mut cuts : Array Nat := #[0]
+    for (_, s, n) in pr do cuts := (cuts.push s).push (s + n)
+    for (gr, _) in grs do
+      for (_, s, n) in gr do cuts := (cuts.push s).push (s + n)
+    let cutList := ((cuts.filter (· < total)).qsort (· < ·)).toList.eraseDups
+    let covering (ends : Array (Endpoint × Nat × Nat)) (m : Nat) : Option (Endpoint × Nat × Nat) :=
+      ends.find? fun (_, s, n) => s ≤ m && m < s + n
+    for b in cutList, e in cutList.tail ++ [total] do
+      let src := covering pr b
+      let dsts := grs.toList.map fun (gr, _) => covering gr b
       -- D81: a synchronous put completes when its data is handed to the channel: its elements are
       -- buffered. From an async put every transfer is a rendezvous, whatever its gets are, and a
       -- broadcast element meets every get at once (D29, D53).
       let buffered := (src.map (·.1.sync)).getD false
-      let prev := if m == 0 then none else some (first + m - 1)
-      elems := elems.push ⟨src.map (·.1.event), dsts.map fun d => d.map fun (ep, _, _) => ep.event, prev, buffered⟩
-      srcOf := srcOf.push (src.map fun (ep, s, _) => (ep.event, m - s))
-      dstOf := dstOf.push (dsts.map fun d => d.map fun (ep, s, _) => (ep.event, m - s))
-      slotName := slotName.push name
-      pos := pos.push m
-      srcLoc := srcLoc.push (src.bind fun (ep, s, _) => (ep.srcPat.posOf (m - s)).map (ep.buf, ·))
-      srcBuf := srcBuf.push ((src.map (·.1.buf)).getD 0)
-      dstLoc := dstLoc.push (dsts.map fun d => d.bind fun (ep, s, _) => (ep.dstPat.posOf (m - s)).map (ep.buf, ·))
-      srcShift := srcShift.push (src.bind (·.1.shiftBy))
-      dstShift := dstShift.push (dsts.map fun d => d.bind fun (ep, _, _) => ep.shiftBy)
-      srcDyn := srcDyn.push ((src.map (·.1.dynShift)).getD [])
-      dstDyn := dstDyn.push (dsts.map fun d => (d.map fun (ep, _, _) => ep.dynShift).getD [])
+      let srcSide : Option SideInfo := src.map fun (ep, s, _) =>
+        { buf := ep.buf, pat := ep.srcPat, j0 := b - s, shift := ep.shiftBy, dyn := ep.dynShift }
+      let dstSides : List (Option SideInfo) := dsts.map (·.map fun (ep, s, _) =>
+        { buf := ep.buf, pat := ep.dstPat, j0 := b - s, shift := ep.shiftBy, dyn := ep.dynShift })
+      (blocks, bm) := pushSeg blocks bm (b == 0) b (e - b) (src.map (·.1.event))
+        (dsts.map (·.map (·.1.event))) buffered name srcSide ((src.map (·.1.buf)).getD 0) dstSides
   -- DMAs with known patterns: a stream from the event to itself, unbuffered (D20, D21).
   let mut dmaEvents : Std.HashSet Nat := {}
   for v in [0:n] do
     let some (sb, sp, db, dp) := ip.staticDmaPat v | continue
     dmaEvents := dmaEvents.insert v
     let cnt := dp.count
-    if elems.size + cnt > maxElems then
+    if nElems + cnt > maxElems then
       throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
-    let first := elems.size
-    for m in [0:cnt] do
-      let x := sp.posOf m
-      elems := elems.push ⟨some v, [some v], if m == 0 then none else some (first + m - 1), false⟩
-      srcOf := srcOf.push none
-      dstOf := dstOf.push [none]
-      slotName := slotName.push s!"event {v}{pathStr ip.ctxs[v]!.path} (air.dma_memcpy_nd)"
-      pos := pos.push m
-      srcLoc := srcLoc.push (x.map (sb, ·))
-      srcBuf := srcBuf.push sb
-      dstLoc := dstLoc.push [(dp.posOf m).map (db, ·)]
-      srcShift := srcShift.push none
-      dstShift := dstShift.push [none]
-      srcDyn := srcDyn.push []
-      dstDyn := dstDyn.push [[]]
+    nElems := nElems + cnt
+    let name := s!"event {v}{pathStr ip.ctxs[v]!.path} (air.dma_memcpy_nd)"
+    (blocks, bm) := pushSeg blocks bm true 0 cnt (some v) [some v] false name
+      (some { buf := sb, pat := sp, j0 := 0 }) sb [some { buf := db, pat := dp, j0 := 0 }]
   -- D54: a transfer an issue starts begins after the issue has run.
   let g' : DepGraph := ⟨g.preds.mapIdx fun v ps =>
     match ca.issueOf[v]? with
     | some i => ps ++ [i]
     | none => ps⟩
-  return { prog := ⟨g', elems⟩, srcOf, dstOf, slotName, pos, srcLoc, srcBuf, dstLoc, dmaEvents,
-           srcShift, dstShift, srcDyn, dstDyn, slotBuf := ip.buffers.size }
+  let bs := blocks
+  return { graph := g', blocks, bmeta := bm, starts := Chan.startsArr blocks,
+           elemsT := Thunk.mk fun _ => (Chan.expandFrom bs 0 0).toArray, dmaEvents,
+           slotBuf := ip.buffers.size }
 
 /-- A fresh buffer number for the values in flight. -/
 def IProgram.slotBuf (ip : IProgram) : Nat := ip.buffers.size
@@ -301,11 +313,11 @@ def IProgram.resultReads (ip : IProgram) (v : Nat) : List Nat := Id.run do
 
 /-- Where element `k` lands at slot `i`. -/
 def ChanModel.dstAt (cm : ChanModel) (k i : Nat) : Option (Nat × Int) :=
-  (cm.dstLoc[k]? >>= (·[i]?)).join
+  (cm.blockAt k).bind fun (m, a) => (m.dsts[i]?).join.bind (·.locAt a)
 
 /-- The issue whose run-time offset shifts element `k`'s destination at slot `i` (D54). -/
 def ChanModel.dstShiftAt (cm : ChanModel) (k i : Nat) : Option Nat :=
-  (cm.dstShift[k]? >>= (·[i]?)).join
+  (cm.blockAt k).bind fun (m, _) => (m.dsts[i]?).join.bind (·.shift)
 
 /-- Element `k`'s write at slot `i`: one location; or, when its position is computed when running
 (D23, D54), any location of the buffer and the values it is computed from. A location it may

@@ -122,6 +122,50 @@ theorem patRanges_cov (base : Int) (ds : List Dim) {lo hi j : Nat} (h1 : lo ≤ 
       simp only [patRanges, hBdef, hBne, ↓reduceIte, List.mem_flatMap, List.mem_range'_1]
       exact ⟨j / B, ⟨hk1, by omega⟩, hr⟩
 
+/-- Where an endpoint's elements lie, by index: a pattern (its positions shifted), or a list
+(`none`: a padded zero), for views and padding. -/
+inductive PosSrc where
+  | dims (shift : Int) (ds : List Dim)
+  | list (ps : Array (Option Int))
+deriving Inhabited, Repr
+
+namespace PosSrc
+
+/-- How many elements. -/
+def count : PosSrc → Nat
+  | dims _ ds => inner ds
+  | list ps => ps.size
+
+/-- The position of element `j`. -/
+def posOf : PosSrc → Nat → Option Int
+  | dims s ds, j => if j < inner ds then some (posAt 0 ds j + s) else none
+  | list ps, j => (ps[j]?).join
+
+/-- The positions of elements `[lo, hi)`, as ranges. -/
+def ranges : PosSrc → Nat → Nat → List (Int × Int)
+  | dims s ds, lo, hi => (patRanges 0 ds lo hi).map fun r => (r.1 + s, r.2 + s)
+  | list ps, lo, hi => ((List.range' lo (hi - lo)).filterMap fun j => (ps[j]?).join).map fun q => (q, q + 1)
+
+/-- **Every position of the interval is in its ranges.** -/
+theorem ranges_cov (P : PosSrc) {lo hi j : Nat} {q : Int} (h1 : lo ≤ j) (h2 : j < hi)
+    (h : P.posOf j = some q) : Chan.Cov (P.ranges lo hi) q := by
+  cases P with
+  | dims s ds =>
+    simp only [posOf] at h
+    split at h
+    · rename_i hj
+      cases h
+      obtain ⟨r, hr, hr1, hr2⟩ := patRanges_cov 0 ds h1 h2 hj
+      exact ⟨(r.1 + s, r.2 + s), List.mem_map.mpr ⟨r, hr, rfl⟩, by simp; omega, by simp; omega⟩
+    · cases h
+  | list ps =>
+    simp only [posOf] at h
+    refine ⟨(q, q + 1), ?_, by simp, by simp <;> omega⟩
+    simp only [ranges, List.mem_map, List.mem_filterMap, List.mem_range'_1]
+    exact ⟨q, ⟨j, ⟨h1, by omega⟩, h⟩, rfl⟩
+
+end PosSrc
+
 end
 
 end Veir.Air

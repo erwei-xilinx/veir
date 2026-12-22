@@ -140,8 +140,8 @@ partial def instantiateRunning (ctx : IRContext OpCode) (func : OperationPtr) (s
       if !cv.raceFree then
         why := why <|> some "the program has a race"
         continue
-      let s := ip.runLabels ctx ca cm cv.trace
-      if cm.decisionsOk ip fp cv.trace s then continue
+      let s := ip.runLabels ctx ca cm cv.trace.get
+      if cm.decisionsOk ip fp cv.trace.get s then continue
       -- The values proposed were not those the execution computes: take those, and redo.
       let mut fixed := decisions
       let mut changed := false

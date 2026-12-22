@@ -588,7 +588,9 @@ def ChanModel.owner (cm : ChanModel) : Chan.Label → Nat
 /-- The checked verdicts: an execution, whether it completes (`none`: internal error), whether it
 is race-free (`Chan.racesOkRangeE`), and witnesses of races for messages. -/
 structure ChanVerdict where
-  trace : List Chan.Label
+  /-- A complete or deadlocked execution, element by element. Computed when asked for: on chunks it
+  has one label per element. -/
+  trace : Thunk (List Chan.Label)
   completes : Option Bool
   raceFree : Bool
   witnesses : List (Nat × Nat)
@@ -731,9 +733,9 @@ def ChanModel.verdictElems (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true)
     let alt := ws.head?.bind fun (i, j) =>
       let (x, y) := (arr[i]!, arr[j]!)
       (Chan.altTrace cp idx x y).map (x, y, ·)
-    { trace := t, completes := c, raceFree := ok, witnesses := ws, alt,
+    { trace := Thunk.pure t, completes := c, raceFree := ok, witnesses := ws, alt,
       witnessThms := ws.map fun _ => "Chan.witness_sound" }
-  else { trace := t, completes := c, raceFree := true, witnesses := [] }
+  else { trace := Thunk.pure t, completes := c, raceFree := true, witnesses := [] }
 
 /-- The checked verdicts, on chunked transfers when they are fewer than the elements and the
 chunking and the chunk condition check (`Chan.chunked_soundR`, `Chan.chunked_deadlock`,
@@ -748,13 +750,17 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
     let idx := Chan.buildIndex pc
     let tc := Chan.genTrace pc idx
     let c := Chan.checkH pc idx tc
-    let t := tc.flatMap (Chan.expandL ch)
+    let t : Thunk (List Chan.Label) := Thunk.mk fun _ => tc.flatMap (Chan.expandL ch)
     let chunks := some (ch.members.size, cp.elems.size)
     if c == some true && checkRaces then
-      -- Each chunked label's footprint computed once (`Chan.memoWith_eq`: the same function).
-      let memo := Chan.buildMemo (Chan.chunkRFp ch fp) tc
-      let cfp := Chan.memoWith memo (Chan.chunkRFp ch fp)
-      if !Chan.condBR ch fp cm.slotBuf tc then cm.verdictElems fp checkRaces
+      -- Each chunked label's members visited once, for its footprint and both chunk checks:
+      -- `Chan.summaryWith_fp` (the footprint is `Chan.chunkRFp`), `Chan.summaryWith_cond` (the
+      -- condition is `Chan.condBR`).
+      let memo := Chan.memoOnce (Chan.chunkSummary ch fp cm.slotBuf) (tc ++ tc.flatMap Chan.sources)
+      let sum := Chan.summaryWith memo ch fp cm.slotBuf
+      let cfp : Chan.RFp := fun X => (sum X).1
+      if !Chan.condBRWith ch (fun X => (sum X).2.1) (fun X => (sum X).2.2) tc then
+        cm.verdictElems fp checkRaces
       else if Chan.racesOkRangeE pc idx cfp tc then
         { trace := t, completes := c, raceFree := true, witnesses := [], chunks }
       else
@@ -782,7 +788,7 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
           (chunkSelfRace cp ch fp tcA[i]!).map fun (k, k', b) =>
             (owner tcA[i]!, b, offs[i]! + min k k', offs[i]! + max k k')
         let selfWs : List (Nat × Nat) := if selfCands.isEmpty then [] else Id.run do
-          let arrE := t.toArray
+          let arrE := t.get.toArray
           let idxE := Chan.buildIndex cp
           let mut seen : Std.HashSet (Nat × Nat) := {}
           let mut out : List (Nat × Nat) := []
@@ -796,7 +802,7 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
         -- Another execution, on chunks, expanded (`Chan.expand_run`).
         let alt := wcs.head?.bind fun ((i, j), (wi, wj)) =>
           (Chan.altTrace pc idx tcA[i]! tcA[j]!).map fun ta =>
-            let ea := t.toArray
+            let ea := t.get.toArray
             (ea[wi]!, ea[wj]!, ta.flatMap (Chan.expandL ch))
         if ws.isEmpty then cm.verdictElems fp checkRaces
         else { trace := t, completes := c, raceFree := false, witnesses := ws, alt, chunks,

@@ -314,7 +314,7 @@ def unkilledAllocs (ctx : IRContext OpCode) (ip : IProgram) : List OperationPtr 
     let fp := ip.labelRFp ca cm fps0
     let cv := cm.verdict fp (checkRaces := false)
     if cv.completes != some true then return all
-    out := (out ++ cm.unkilled ip fp cv.trace).eraseDups
+    out := (out ++ cm.unkilled ip fp cv.trace.get).eraseDups
   return out
 
 /-- `extractRunningOnce`, with each core's copy of a scratch buffer (D72) where every copy is
@@ -477,7 +477,7 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       | some false => header := header <|> some s!"deadlocks{tag} (see `races`)"
       | none => header := header <|> some s!"internal error: the proposed execution failed its check{tag}"
       | some true =>
-        let first := outcome ip (ip.runLabels ctx.raw ca cm cv.trace)
+        let first := outcome ip (ip.runLabels ctx.raw ca cm cv.trace.get)
         if !outcomes.any (·.1 == first) then outcomes := outcomes ++ [(first, tag)]
         if cv.raceFree then
           let d82 := (d82Races ip ca cm fps0).1
@@ -651,10 +651,11 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
   let labelAt := cm.labelName eventAt
   let fp := ip.labelRFp ca cm fps0
   let cv := cm.verdict fp
-  let fired : Std.HashSet Chan.Label := Std.HashSet.ofList cv.trace
   match cv.completes with
   | none => out := out ++ ["  internal error: the proposed execution failed its check"]
   | some false =>
+    -- Built here only: the trace has one label per element.
+    let fired : Std.HashSet Chan.Label := Std.HashSet.ofList cv.trace.get
     let unfinished := (List.range p.events.size).filter fun v => !fired.contains (.finish v)
     let waiting := (List.range cp.elems.size).filter fun k =>
       match cp.elems[k]? with
@@ -688,7 +689,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
       | none => false
     if !left.isEmpty then
       out := out ++ [s!"  error: {left.length} element(s) of synchronous puts are never got: data left in the channel (D75, D81)"]
-    let arr := cv.trace.toArray
+    let arr := if cv.witnesses.isEmpty then #[] else cv.trace.get.toArray
     let mut seen : Std.HashSet (Nat × Nat × String) := {}
     if !cv.raceFree && cv.witnesses.isEmpty then
       out := out ++ ["  race: the race check failed, and the reporter found no witness"]
@@ -1076,8 +1077,8 @@ def cmdFraming (args : Args) (file : String) : IO Bool := do
       let fp := ip.labelRFp ca cm fps0
       let cv := cm.verdict fp (checkRaces := false)
       if cv.completes != some true then continue
-      labels := labels + cv.trace.length
-      for i in ip.framingCheck ctx.raw ca cm fp cv.trace do
+      labels := labels + cv.trace.get.length
+      for i in ip.framingCheck ctx.raw ca cm fp cv.trace.get do
         let line := s!"  {cm.labelName eventAt i.label}: {i.msg}"
         if !issues.contains line then issues := issues ++ [line]
     if issues.isEmpty then
@@ -1129,7 +1130,7 @@ def cmdOutcome (args : Args) (file : String) : IO Unit := do
       let cv := cm.verdict (fun _ => []) (checkRaces := false)
       match cv.completes with
       | some true =>
-        let r := hostOutcome ip (ip.runLabels ctx.raw ca cm cv.trace)
+        let r := hostOutcome ip (ip.runLabels ctx.raw ca cm cv.trace.get)
         if !outs.contains r then outs := outs ++ [r]
       | some false => bad := bad <|> some "deadlocks"
       | none => bad := bad <|> some "internal error: the proposed execution failed its check"

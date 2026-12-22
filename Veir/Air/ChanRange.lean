@@ -313,6 +313,15 @@ theorem joinRanges_cov {rs : List (Int × Int)} {q : Int} (h : Cov rs q) : Cov (
     (Or.inr ⟨r, List.mem_mergeSort.mpr hr, h1, h2⟩)
   exact ⟨r', List.mem_reverse.mpr hr', h1', h2'⟩
 
+/-- `joinRanges` without sorting first: ranges that meet the last one joined, in the order given.
+For members in stream order that is usually as few ranges, without the sort. -/
+def joinRangesU (rs : List (Int × Int)) : List (Int × Int) :=
+  (rs.foldl joinStep []).reverse
+
+theorem joinRangesU_cov {rs : List (Int × Int)} {q : Int} (h : Cov rs q) : Cov (joinRangesU rs) q := by
+  obtain ⟨r', hr', h1', h2'⟩ := foldl_join_cov rs [] q (Or.inr h)
+  exact ⟨r', List.mem_reverse.mpr hr', h1', h2'⟩
+
 /-- A chunked label's footprint, as ranges: its members', per buffer and kind, ranges that meet
 joined. -/
 def chunkRFp (ch : Chunking) (rfp : RFp) : RFp := fun X =>
@@ -320,7 +329,7 @@ def chunkRFp (ch : Chunking) (rfp : RFp) : RFp := fun X =>
   let keys := dedupBK (accs.map fun a => (a.buf, a.kind == .write))
   keys.map fun (b, w) =>
     { buf := b, kind := if w then .write else .read,
-      ranges := joinRanges ((accs.filter fun a => a.buf == b && (a.kind == .write) == w).flatMap (·.ranges)) }
+      ranges := joinRangesU ((accs.filter fun a => a.buf == b && (a.kind == .write) == w).flatMap (·.ranges)) }
 
 theorem elems_cov {a : RAcc} {q : Int} : q ∈ a.elems ↔ Cov a.ranges q := by
   constructor
@@ -342,14 +351,14 @@ theorem chunkRFp_cov (hv : Valid p ch) (rfp : RFp) {x : Label} (hx : Kinded p x)
   let key := (a.buf, a.kind == .write)
   let accs := (List.range (width ch (up ch x))).flatMap fun k => rfp (memL ch (up ch x) k)
   let rs := (accs.filter fun b => b.buf == a.buf && (b.kind == .write) == (a.kind == .write)).flatMap (·.ranges)
-  let b : RAcc := { buf := a.buf, kind := if a.kind == .write then .write else .read, ranges := joinRanges rs }
+  let b : RAcc := { buf := a.buf, kind := if a.kind == .write then .write else .read, ranges := joinRangesU rs }
   refine ⟨b.toAccess, ?_, ?_⟩
   · simp only [toLFp, chunkRFp, List.mem_map]
     exact ⟨_, ⟨key, mem_dedupBK (List.mem_map.mpr ⟨a, hacc, rfl⟩), rfl⟩, rfl⟩
   · refine ⟨rfl, fun hw => by simp only [RAcc.toAccess] at hw; simp [b, hw, RAcc.toAccess], fun q hq => ?_⟩
     simp only [RAcc.toAccess] at hq ⊢
     rw [elems_cov] at hq ⊢
-    apply joinRanges_cov
+    apply joinRangesU_cov
     obtain ⟨r, hr, h1, h2⟩ := hq
     refine ⟨r, List.mem_flatMap.mpr ⟨a, List.mem_filter.mpr ⟨hacc, by simp⟩, hr⟩, h1, h2⟩
 
@@ -400,6 +409,89 @@ theorem condB_of_condBR {rfp : RFp} {slot : Nat} {tc : List Label} (h : condBR c
     refine ⟨⟨slotOwn_of_R h1, slotOwn_of_R h2⟩, ?_⟩
     rw [← bufKindsR_eq, ← bufKindsR_eq]
     exact h3
+
+/-- `condBR` with each label's two checks given: `so X` for `slotOwnBR`, `bk X` for `bufKindsR`. -/
+def condBRWith (ch : Chunking) (so : Label → Bool) (bk : Label → List (Nat × Bool))
+    (tc : List Label) : Bool :=
+  tc.all fun T => (sources T).all fun X =>
+    decide (width ch T ≤ 1) || so X && so T &&
+    let bt := bk T
+    (bk X).all fun (b, w) => bt.all fun (b', w') => b != b' || (!w && !w')
+
+theorem condBR_eq_with (rfp : RFp) (slot : Nat) (tc : List Label) :
+    condBR ch rfp slot tc = condBRWith ch (slotOwnBR ch rfp slot) (bufKindsR ch rfp slot) tc := rfl
+
+/-- A chunked label's footprint from its members' accesses, as `chunkRFp` computes it. -/
+def chunkAccsFp (accs : List RAcc) : List RAcc :=
+  let keys := dedupBK (accs.map fun a => (a.buf, a.kind == .write))
+  keys.map fun (b, w) =>
+    { buf := b, kind := if w then .write else .read,
+      ranges := joinRangesU ((accs.filter fun a => a.buf == b && (a.kind == .write) == w).flatMap (·.ranges)) }
+
+/-- One pass over a chunked label's members: its footprint, `slotOwnBR` and `bufKindsR`
+(`chunkSummary_eq`). The three would otherwise each compute every member's footprint. -/
+def chunkSummary (ch : Chunking) (rfp : RFp) (slot : Nat) (X : Label) :
+    List RAcc × Bool × List (Nat × Bool) :=
+  let ms := (List.range (width ch X)).map fun a => (a, rfp (memL ch X a))
+  let accs := ms.flatMap (·.2)
+  (chunkAccsFp accs,
+   ms.all (fun m => m.2.all fun acc =>
+     acc.buf != slot || acc.ranges.all fun r => r.1 == elemPos (memL ch X m.1) && r.2 == r.1 + 1),
+   dedupBK (accs.filterMap fun acc => if acc.buf = slot then none else some (acc.buf, acc.kind == .write)))
+
+theorem chunkSummary_eq (rfp : RFp) (slot : Nat) (X : Label) :
+    chunkSummary ch rfp slot X = (chunkRFp ch rfp X, slotOwnBR ch rfp slot X, bufKindsR ch rfp slot X) := by
+  simp only [chunkSummary, chunkRFp, chunkAccsFp, slotOwnBR, bufKindsR, List.flatMap_map,
+    List.all_map, Function.comp_def, List.filterMap_flatMap]
+
+/-- `f` on each label of `ls`, computed once. -/
+def memoOnce {α : Type} (f : Label → α) (ls : List Label) : Std.HashMap Label α :=
+  ls.foldl (fun m x => if m.contains x then m else m.insert x (f x)) {}
+
+theorem memoOnce_get {α : Type} (f : Label → α) (ls : List Label) (x : Label) :
+    ((memoOnce f ls)[x]?).getD (f x) = f x := by
+  suffices H : ∀ (l : List Label) (m : Std.HashMap Label α), (∀ y v, m[y]? = some v → v = f y) →
+      ∀ v, (l.foldl (fun m x => if m.contains x then m else m.insert x (f x)) m)[x]? = some v →
+        v = f x by
+    simp only [memoOnce]
+    cases h : (ls.foldl (fun m x => if m.contains x then m else m.insert x (f x))
+        ({} : Std.HashMap Label α))[x]? with
+    | none => rfl
+    | some v => exact H ls {} (by simp) v h
+  intro l
+  induction l with
+  | nil => intro m hm v h; exact hm x v h
+  | cons y ys ih =>
+    intro m hm
+    apply ih
+    intro z v hz
+    simp only at hz
+    split at hz
+    · exact hm z v hz
+    · rw [Std.HashMap.getElem?_insert] at hz
+      split at hz
+      · rename_i h; simp only [beq_iff_eq] at h; subst h; exact (Option.some.inj hz).symm
+      · exact hm z v hz
+
+/-- Each label's summary, looked up in `m` first. Build `m` once with `memoOnce`, outside the calls. -/
+def summaryWith (m : Std.HashMap Label (List RAcc × Bool × List (Nat × Bool))) (ch : Chunking)
+    (rfp : RFp) (slot : Nat) (X : Label) : List RAcc × Bool × List (Nat × Bool) :=
+  (m[X]?).getD (chunkSummary ch rfp slot X)
+
+/-- **The footprint from the summaries is `chunkRFp`.** -/
+theorem summaryWith_fp (rfp : RFp) (slot : Nat) (ls : List Label) :
+    (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).1) = chunkRFp ch rfp := by
+  funext X
+  simp only [summaryWith]
+  rw [memoOnce_get, chunkSummary_eq]
+
+/-- **The chunk condition from the summaries is `condBR`.** -/
+theorem summaryWith_cond (rfp : RFp) (slot : Nat) (ls tc : List Label) :
+    condBRWith ch (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).2.1)
+      (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).2.2) tc =
+      condBR ch rfp slot tc := by
+  simp only [summaryWith, memoOnce_get]
+  simp only [chunkSummary_eq, condBR_eq_with]
 
 /-- **The chunked verdicts, with footprints as ranges.** -/
 theorem chunked_soundR {rfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : List Label}

@@ -610,6 +610,80 @@ theorem condBR_of_blocks (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r
       · cases w <;> simp_all
       · cases w' <;> simp_all
 
+/-! ### The verdicts, through the blocks -/
+
+/-- A chunked label's members' labels, from the blocks' first elements (`expandL_chunkingOf`). -/
+def bexpandL (bs : Array Chan.Block) (st : Array Nat) (X : Chan.Label) : List Chan.Label :=
+  match X with
+  | .start v => [.start v]
+  | .finish v => [.finish v]
+  | .read c => (List.range (Chan.blen bs c)).map fun a => .read (st[c]?.getD 0 + a)
+  | .push c => (List.range (Chan.blen bs c)).map fun a => .push (st[c]?.getD 0 + a)
+  | .pull c i => (List.range (Chan.blen bs c)).map fun a => .pull (st[c]?.getD 0 + a) i
+  | .xfer c => (List.range (Chan.blen bs c)).map fun a => .xfer (st[c]?.getD 0 + a)
+
+theorem expandL_chunkingOf (bs : Array Chan.Block) (X : Chan.Label) :
+    Chan.expandL (Chan.chunkingOf bs) X = bexpandL bs (Chan.startsArr bs) X := by
+  have hst := (Chan.startsArr_spec (bs := bs)).2
+  have hmem (c a : Nat) (ha : a < Chan.blen bs c) :
+      (Chan.chunkingOf bs).mem c a = (Chan.startsArr bs)[c]?.getD 0 + a := by
+    have hc : c < bs.size := by
+      by_cases hc : c < bs.size
+      · exact hc
+      · exfalso; have : Chan.blen bs c = 0 := by simp [Chan.blen, hc]; rfl
+        omega
+    rw [Chan.chunkingOf_mem hc ha, hst c (by omega)]; rfl
+  simp only [Chan.expandL, width_chunkingOf]
+  cases X <;> simp only [bwidth, bexpandL, List.range_one, List.map_cons, List.map_nil, Chan.memL] <;>
+    first
+    | rfl
+    | exact List.map_congr_left fun a ha => by simp only [Chan.memL]; rw [hmem _ a (List.mem_range.mp ha)]
+
+/-- **The verdicts on the blocks' chunked program are the element program's.** Completes and
+race-free when the chunked program completes and its footprints do not race. -/
+theorem blocks_sound (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    {idx : Array (List Nat)} {tc : List Chan.Label}
+    (hok : Chan.blocksOkB cm.blocks = true) (h : cm.blocksSaneB = true)
+    (hr : cm.sidesRealB ip.buffers.size = true)
+    (hcond : ip.blockCondB cm.blocks (ip.blockRFp ca cm r0) tc = true)
+    (hc : Chan.checkH (Chan.chunkProg cm.graph cm.blocks) idx tc = some true)
+    (hrace : Chan.racesOkRangeE (Chan.chunkProg cm.graph cm.blocks) idx (ip.blockRFp ca cm r0) tc = true) :
+    (∃ t G, Chan.Run (Chan.expand cm.blocks cm.graph) [] t G ∧ Chan.Done (Chan.expand cm.blocks cm.graph) G) ∧
+      Chan.RaceFree (Chan.expand cm.blocks cm.graph) (Chan.toLFp (ip.labelRFp ca cm r0))
+        fun x => Chan.Kinded (Chan.expand cm.blocks cm.graph) x ∧ Chan.up (Chan.chunkingOf cm.blocks) x ∈ tc := by
+  rw [← Chan.chunked_expand cm.graph hok] at hc hrace
+  exact Chan.chunked_soundCov (Chan.valid_expand cm.graph hok) (condBR_of_blocks ip ca cm r0 h hr hcond)
+    (blockRFp_cov ip ca cm r0 h) hc hrace
+
+/-- **Deadlock, on the blocks.** -/
+theorem blocks_deadlock (cm : ChanModel) {idx : Array (List Nat)} {tc : List Chan.Label}
+    (hok : Chan.blocksOkB cm.blocks = true)
+    (hc : Chan.checkH (Chan.chunkProg cm.graph cm.blocks) idx tc = some false) :
+    ¬ ∃ t G, Chan.Run (Chan.expand cm.blocks cm.graph) [] t G ∧ Chan.Done (Chan.expand cm.blocks cm.graph) G := by
+  rw [← Chan.chunked_expand cm.graph hok] at hc
+  exact Chan.chunked_deadlockV (Chan.valid_expand cm.graph hok) hc
+
+/-- **One outcome, on the blocks**: every complete execution of the element program ends as the
+blocks' execution, expanded by `bexpandL`, does. -/
+theorem blocks_outcome {V : Type} (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    {eff : Chan.Label → Mem V → Mem V} {idx : Array (List Nat)} {tc : List Chan.Label}
+    (hok : Chan.blocksOkB cm.blocks = true) (hwf : Chan.blocksWfB cm.graph cm.blocks = true)
+    (h : cm.blocksSaneB = true) (hr : cm.sidesRealB ip.buffers.size = true)
+    (hfr : Chan.LFramed (Chan.toLFp (ip.labelRFp ca cm r0)) eff)
+    (hcond : ip.blockCondB cm.blocks (ip.blockRFp ca cm r0) tc = true)
+    (hc : Chan.checkH (Chan.chunkProg cm.graph cm.blocks) idx tc = some true)
+    (hrace : Chan.racesOkRangeE (Chan.chunkProg cm.graph cm.blocks) idx (ip.blockRFp ca cm r0) tc = true)
+    {t' G' : List Chan.Label} (hrun : Chan.Run (Chan.expand cm.blocks cm.graph) [] t' G')
+    (d : Chan.Done (Chan.expand cm.blocks cm.graph) G') (m : Mem V) :
+    Chan.runL eff t' m = Chan.runL eff (tc.flatMap (bexpandL cm.blocks (Chan.startsArr cm.blocks))) m := by
+  rw [← Chan.chunked_expand cm.graph hok] at hc hrace
+  have := Chan.outcome_uniqueCov (Chan.wfB_expand cm.graph hwf) hfr (Chan.valid_expand cm.graph hok)
+    (condBR_of_blocks ip ca cm r0 h hr hcond) (blockRFp_cov ip ca cm r0 h) hc hrace hrun d m
+  rw [this]
+  have hf : Chan.expandL (Chan.chunkingOf cm.blocks) = bexpandL cm.blocks (Chan.startsArr cm.blocks) :=
+    funext (expandL_chunkingOf cm.blocks)
+  rw [hf]
+
 end
 
 end Veir.Air

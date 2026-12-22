@@ -134,6 +134,10 @@ def endAt? {α : Type} (ends : Array (Endpoint × Nat × Array α)) (c m : Nat) 
   | some e@(_, s, _) => if s ≤ m then some e else none
   | none => none
 
+/-- The most elements the element model is built for: past it, building it and checking it take
+minutes and gigabytes, so the function is refused at once (as `maxEvents`). -/
+def maxElems : Nat := 4000000
+
 def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     (putOrder : List (StreamKey × List Nat) := []) : Except String ChanModel := do
   let p := ip.prog
@@ -192,6 +196,8 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         gs := gs + arr.size
       grs := grs.push (gr, gs)
     let total := grs.foldl (fun acc (_, gs) => max acc gs) ps
+    if elems.size + total > maxElems then
+      throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
     let first := elems.size
     let mut pc := 0
     let mut gcs : Array Nat := grs.map fun _ => 0
@@ -226,6 +232,8 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
   for v in [0:n] do
     let some (sb, stream, db, dpos) := ip.staticDma v | continue
     dmaEvents := dmaEvents.insert v
+    if elems.size + dpos.length > maxElems then
+      throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
     let first := elems.size
     for x in stream, q in dpos, m in [0:dpos.length] do
       elems := elems.push ⟨some v, [some v], if m == 0 then none else some (first + m - 1), false⟩

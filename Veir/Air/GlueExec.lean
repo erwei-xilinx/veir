@@ -2359,7 +2359,7 @@ theorem dmaFootprint_facts {ip : IProgram} {v : Nat} {s : MState} {info : DmaInf
       some (so, sz, ss, dO, dz, ds) := by
     unfold dmaKnown; rw [e1, e2, e3, e4, e5, e6]; rfl
   unfold IProgram.dmaFootprint
-  simp only [hstat, hi, envBuf_of_res hsb, envBuf_of_res hdb]
+  simp only [IProgram.staticDmaPat_none hstat, hi, envBuf_of_res hsb, envBuf_of_res hdb]
   cases hks : dmaKnown (ip.envVal v) info with
   | none =>
     refine ⟨fun p hp => fdoes_whole (by simp [IProgram.wholeOf]) (hbs p hp).1 (hbs p hp).2,

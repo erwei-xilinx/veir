@@ -203,14 +203,6 @@ def IProgram.endpointShape (ip : IProgram) (v : Nat) (issue : Option Nat := none
                 dims, padBefore := info.padBefore, padAfter := info.padAfter, shift, shiftBy,
                 inst := c.launchInst, dynShift }
 
-/-- Every position of a pattern, shifted, is in bounds: from each dimension's extremes, without
-listing them. -/
-def dimsInBounds (t : MemRefType) (ds : List Dim) (shift : Int) : Bool :=
-  if ds.any (·.size == 0) then true else
-  let lo := ds.foldl (fun acc d => acc + min (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
-  let hi := ds.foldl (fun acc d => acc + max (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
-  t.inBounds lo && t.inBounds hi
-
 /-- The endpoint of a channel event, from what is known before running: its pattern, its
 positions not listed. -/
 def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :

@@ -251,12 +251,14 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
   -- DMAs with known patterns: a stream from the event to itself, unbuffered (D20, D21).
   let mut dmaEvents : Std.HashSet Nat := {}
   for v in [0:n] do
-    let some (sb, stream, db, dpos) := ip.staticDma v | continue
+    let some (sb, sp, db, dp) := ip.staticDmaPat v | continue
     dmaEvents := dmaEvents.insert v
-    if elems.size + dpos.length > maxElems then
+    let cnt := dp.count
+    if elems.size + cnt > maxElems then
       throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
     let first := elems.size
-    for x in stream, q in dpos, m in [0:dpos.length] do
+    for m in [0:cnt] do
+      let x := sp.posOf m
       elems := elems.push ⟨some v, [some v], if m == 0 then none else some (first + m - 1), false⟩
       srcOf := srcOf.push none
       dstOf := dstOf.push [none]
@@ -264,7 +266,7 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
       pos := pos.push m
       srcLoc := srcLoc.push (x.map (sb, ·))
       srcBuf := srcBuf.push sb
-      dstLoc := dstLoc.push [some (db, q)]
+      dstLoc := dstLoc.push [(dp.posOf m).map (db, ·)]
       srcShift := srcShift.push none
       dstShift := dstShift.push [none]
       srcDyn := srcDyn.push []

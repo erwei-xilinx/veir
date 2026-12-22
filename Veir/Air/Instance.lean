@@ -2,6 +2,7 @@ module
 
 public import Veir.Air.MemProgram
 public import Veir.Air.Affine
+public import Veir.Air.BlockPattern
 
 namespace Veir.Air
 
@@ -2563,11 +2564,26 @@ def IProgram.finish (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MSta
 def IProgram.run (ctx : IRContext OpCode) (ip : IProgram) (order : List Nat) : MState :=
   order.foldl (fun s v => ip.finish ctx v s) ip.initState
 
-/-- A DMA whose buffers and patterns are known before running: its source buffer and stream
-(`none` for padding), its destination buffer and positions. `none` if anything is unknown or the
-DMA is invalid (D20); such a DMA stays one atomic event. -/
-def IProgram.staticDma (ip : IProgram) (v : Nat) :
-    Option (Nat × List (Option Int) × Nat × List Int) := do
+/-- Every position of a pattern, shifted, is in bounds: from each dimension's extremes, without
+listing them. -/
+def dimsInBounds (t : MemRefType) (ds : List Dim) (shift : Int) : Bool :=
+  if ds.any (·.size == 0) then true else
+  let lo := ds.foldl (fun acc d => acc + min (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
+  let hi := ds.foldl (fun acc d => acc + max (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
+  t.inBounds lo && t.inBounds hi
+
+/-- Ranges of a list of positions, or of a pattern's positions in its order, as `runsOf` gives
+them: rows of the pattern joined where one ends where the next starts. -/
+def PosSrc.runs (P : PosSrc) : List (Int × Int) :=
+  match P with
+  | .list ps => runsOf (ps.toList.filterMap id)
+  | .dims _ _ =>
+    ((P.ranges 0 P.count).foldl (fun (acc : List (Int × Int)) r => match acc with
+      | (lo, hi) :: rest => if r.1 == hi then (lo, r.2) :: rest else r :: acc
+      | [] => [r]) []).reverse
+
+/-- A DMA's two sides as patterns, when known before running (`staticDma` lists them). -/
+def IProgram.staticDmaPat (ip : IProgram) (v : Nat) : Option (Nat × PosSrc × Nat × PosSrc) := do
   let e ← ip.prog.events[v]?
   if e.kind != .dma && e.kind != .dmaBlocking then none
   let info ← ip.dmas[v]?
@@ -2583,18 +2599,19 @@ def IProgram.staticDma (ip : IProgram) (v : Nat) :
     | some (.result e i) =>
       if side.offsets.isEmpty && side.sizes.isEmpty && side.strides.isEmpty then ip.viewPos[(e, i)]? else none
     | _ => none
+  -- A whole buffer: its positions in order.
+  let wholeOf (vp : ValuePtr) (side : DmaSide) : Option (Nat × PosSrc) :=
+    (c.env[vp]? >>= bufOfH).bind fun b =>
+      if side.offsets.isEmpty && side.sizes.isEmpty && side.strides.isEmpty then
+        some (b, .dims 0 [⟨0, ip.buffers[b]!.type.numel, 1⟩]) else none
   if (viewOf info.src.memref info.src).isSome || (viewOf info.dst.memref info.dst).isSome then
     if !info.padBefore.isEmpty then none
-    let (sb, sp) ← (viewOf info.src.memref info.src) <|>
-      ((c.env[info.src.memref]? >>= bufOfH).bind fun b =>
-        if info.src.offsets.isEmpty && info.src.sizes.isEmpty && info.src.strides.isEmpty then
-          some (b, (List.range ip.buffers[b]!.type.numel).toArray.map Int.ofNat) else none)
-    let (db, dp) ← (viewOf info.dst.memref info.dst) <|>
-      ((c.env[info.dst.memref]? >>= bufOfH).bind fun b =>
-        if info.dst.offsets.isEmpty && info.dst.sizes.isEmpty && info.dst.strides.isEmpty then
-          some (b, (List.range ip.buffers[b]!.type.numel).toArray.map Int.ofNat) else none)
-    if sp.size != dp.size then none
-    return (sb, sp.toList.map some, db, dp.toList)
+    let (sb, sp) ← ((viewOf info.src.memref info.src).map fun (b, P) => (b, PosSrc.list (P.map some))) <|>
+      wholeOf info.src.memref info.src
+    let (db, dp) ← ((viewOf info.dst.memref info.dst).map fun (b, P) => (b, PosSrc.list (P.map some))) <|>
+      wholeOf info.dst.memref info.dst
+    if sp.count != dp.count then none
+    return (sb, sp, db, dp)
   let sb ← c.env[info.src.memref]? >>= bufOfH
   let db ← c.env[info.dst.memref]? >>= bufOfH
   let entries (xs : Array (Int ⊕ ValuePtr)) : Option (Array Int) :=
@@ -2606,15 +2623,28 @@ def IProgram.staticDma (ip : IProgram) (v : Nat) :
       (← (entries info.src.sizes).elim (throw "") pure) (← (entries info.src.strides).elim (throw "") pure)
     let ddims ← sidePositions dt (← (entries info.dst.offsets).elim (throw "") pure)
       (← (entries info.dst.sizes).elim (throw "") pure) (← (entries info.dst.strides).elim (throw "") pure)
-    let stream ← srcStream sdims info.padBefore info.padAfter
-    let dpos := positions ddims
-    if stream.length != dpos.length then throw ""
-    checkBounds st "" (stream.filterMap id)
-    checkBounds dt "" dpos
-    pure (sb, stream, db, dpos)
+    let sp : PosSrc ← if info.padBefore.isEmpty then pure (.dims 0 sdims)
+      else do
+        let stream ← srcStream sdims info.padBefore info.padAfter
+        checkBounds st "" (stream.filterMap id)
+        pure (.list stream.toArray)
+    if sp.count != inner ddims then throw ""
+    if info.padBefore.isEmpty && !dimsInBounds st sdims 0 then throw ""
+    if !dimsInBounds dt ddims 0 then throw ""
+    pure (sb, sp, db, PosSrc.dims 0 ddims)
   match r with
   | .ok x => some x
   | .error _ => none
+
+/-- A DMA whose patterns are known before running: its source stream (`none` is a padded zero)
+and destination positions, listed. -/
+def IProgram.staticDma (ip : IProgram) (v : Nat) :
+    Option (Nat × List (Option Int) × Nat × List Int) :=
+  (ip.staticDmaPat v).map fun (sb, sp, db, dp) => (sb, sp.toList, db, dp.toList.filterMap id)
+
+theorem IProgram.staticDmaPat_none {ip : IProgram} {v : Nat} (h : ip.staticDma v = none) :
+    ip.staticDmaPat v = none := by
+  simpa [IProgram.staticDma] using h
 
 /-! ### Footprints -/
 
@@ -2768,8 +2798,8 @@ known; an access whose elements are not known is the whole buffer (D23), and a d
 written only in part is read as well, as its other elements keep what they held. -/
 def IProgram.dmaFootprint (ip : IProgram) (v : Nat) : List RAcc × List String :=
   let whole (b : Nat) : List (Int × Int) := [(0, (ip.buffers[b]!.type.numel : Int))]
-  match ip.staticDma v with
-  | some (sb, stream, db, dpos) => ([⟨sb, .read, runsOf (stream.filterMap id)⟩, ⟨db, .write, runsOf dpos⟩], [])
+  match ip.staticDmaPat v with
+  | some (sb, sp, db, dp) => ([⟨sb, .read, sp.runs⟩, ⟨db, .write, dp.runs⟩], [])
   | none =>
     let info := ip.dmas[v]!
     match ip.envBuf v info.src.memref, ip.envBuf v info.dst.memref with

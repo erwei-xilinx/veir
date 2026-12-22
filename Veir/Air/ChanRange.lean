@@ -506,6 +506,48 @@ theorem chunked_soundR {rfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : L
   exact raceFree_of_chunked hv' (condOk_of_condB hv' (condB_of_condBR hcond))
     (fun x hx => chunkRFp_cov hv' rfp hx) (fun x h => ⟨h.1, h.2⟩) (raceFree_of_racesOkRangeE hr)
 
+/-- **The chunked verdicts**, for a chunking known valid (`Valid`, not checked by `validB`) and a
+chunked footprint `cfp` that covers each member's (not only `chunkRFp`). -/
+theorem chunked_soundCov {rfp cfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : List Label}
+    (hv : Valid p ch) (hcond : condBR ch rfp slot tc = true)
+    (hcov : ∀ x, Kinded p x → ∀ a ∈ toLFp rfp x, ∃ b ∈ toLFp cfp (up ch x), Covers a b)
+    (hc : checkH (chunked p ch) idx tc = some true)
+    (hr : racesOkRangeE (chunked p ch) idx cfp tc = true) :
+    (∃ t G, Run p [] t G ∧ Done p G) ∧
+      RaceFree p (toLFp rfp) fun x => Kinded p x ∧ up ch x ∈ tc := by
+  obtain ⟨G, r, d⟩ := checkH_true hc
+  refine ⟨completes_of_chunked hv r d, ?_⟩
+  exact raceFree_of_chunked hv (condOk_of_condB hv (condB_of_condBR hcond)) hcov
+    (fun x h => ⟨h.1, h.2⟩) (raceFree_of_racesOkRangeE hr)
+
+/-- **Deadlock, through a chunking known valid.** -/
+theorem chunked_deadlockV {idx : Array (List Nat)} {tc : List Label} (hv : Valid p ch)
+    (hc : checkH (chunked p ch) idx tc = some false) : ¬ ∃ t G, Run p [] t G ∧ Done p G :=
+  fun h => checkH_false hc ((completes_iff hv).mpr h)
+
+/-- **Outcomes, through a chunking known valid and a covering chunked footprint.** -/
+theorem outcome_uniqueCov {V : Type} {rfp cfp : RFp} {eff : Label → Mem V → Mem V} {slot : Nat}
+    {idx : Array (List Nat)} {tc : List Label} (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff)
+    (hv : Valid p ch) (hcond : condBR ch rfp slot tc = true)
+    (hcov : ∀ x, Kinded p x → ∀ a ∈ toLFp rfp x, ∃ b ∈ toLFp cfp (up ch x), Covers a b)
+    (hc : checkH (chunked p ch) idx tc = some true)
+    (hr : racesOkRangeE (chunked p ch) idx cfp tc = true)
+    {t' G' : List Label} (h : Run p [] t' G') (d : Done p G') (m : Mem V) :
+    runL eff t' m = runL eff (tc.flatMap (expandL ch)) m := by
+  obtain ⟨Gc, rc, dc⟩ := checkH_true hc
+  obtain ⟨G, r, dG⟩ := expand_run hv rc dc
+  have hrf := (chunked_soundCov hv hcond hcov hc hr).2
+  have hS : RaceFree p (toLFp rfp) (· ∈ tc.flatMap (expandL ch)) := by
+    intro x y hx hy hne hcf
+    have mem (z : Label) (hz : z ∈ tc.flatMap (expandL ch)) : Kinded p z ∧ up ch z ∈ tc := by
+      simp only [List.mem_flatMap, expandL, List.mem_map, List.mem_range] at hz
+      obtain ⟨X, hX, a, ha, rfl⟩ := hz
+      have hk := kinded_of_en (rc.inv Inv.nil X ((rc.mem X).mpr (Or.inl hX)))
+      have hm := memL_mem hv hk ha
+      exact ⟨hm.1, by rw [hm.2]; exact hX⟩
+    exact hrf x y (mem x hx) (mem y hy) hne hcf
+  exact (deterministic (wf_of_wfB hw) hfr r dG h d hS m).symm
+
 /-- **Outcomes, on chunks, with footprints as ranges.** -/
 theorem outcome_uniqueCR {V : Type} {rfp : RFp} {eff : Label → Mem V → Mem V} {slot : Nat}
     {idx : Array (List Nat)} {tc : List Label} (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff)

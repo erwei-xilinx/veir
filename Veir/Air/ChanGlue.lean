@@ -66,6 +66,27 @@ structure ChanModel where
   /-- The buffer number of the values in flight (`IProgram.slotBuf`). -/
   slotBuf : Nat := 0
 
+/-! Element `k`'s data. The rest of the glue and its proofs read the model through these. -/
+
+/-- Where element `k` is read from (`none`: a padded zero, or no put). -/
+def ChanModel.srcLocAt (cm : ChanModel) (k : Nat) : Option (Nat × Int) := (cm.srcLoc[k]?).join
+/-- The buffer element `k`'s put reads (for a padded zero's type). -/
+def ChanModel.srcBufAt (cm : ChanModel) (k : Nat) : Nat := cm.srcBuf[k]!
+/-- D54: the issue whose run-time offset shifts element `k`'s source. -/
+def ChanModel.srcShiftAt (cm : ChanModel) (k : Nat) : Option Nat := (cm.srcShift[k]?).join
+/-- D23: offsets computed by events that shift element `k`'s source. -/
+def ChanModel.srcDynAt (cm : ChanModel) (k : Nat) : List (HVal × Int) := (cm.srcDyn[k]?).getD []
+/-- Where element `k` lands, per slot. -/
+def ChanModel.dstLocsAt (cm : ChanModel) (k : Nat) : List (Option (Nat × Int)) := (cm.dstLoc[k]?).getD []
+/-- How many slots element `k` has. -/
+def ChanModel.nDsts (cm : ChanModel) (k : Nat) : Nat := (cm.dstLoc[k]?.map (·.length)).getD 0
+/-- D23: offsets computed by events that shift element `k`'s destination at slot `i`. -/
+def ChanModel.dstDynAt (cm : ChanModel) (k i : Nat) : List (HVal × Int) := (cm.dstDyn[k]? >>= (·[i]?)).getD []
+/-- Element `k`'s position in its stream. -/
+def ChanModel.posAt (cm : ChanModel) (k : Nat) : Nat := cm.pos[k]!
+/-- Element `k`'s stream, for messages. -/
+def ChanModel.slotNameAt (cm : ChanModel) (k : Nat) : String := cm.slotName[k]!
+
 /-- The streams of a program: the slots a put feeds together (one, or a broadcast's), and slots
 only gets read. -/
 abbrev StreamKey := String × List (List Int) × Option (Nat × List Int)
@@ -289,7 +310,7 @@ def ChanModel.dstShiftAt (cm : ChanModel) (k i : Nat) : Option Nat :=
 write but need not is also read: where it does not write, the location keeps what it held, which
 the effect then depends on (`Chan.LFramed`). -/
 def ChanModel.dstAccess (cm : ChanModel) (ip : IProgram) (k i : Nat) : List Access :=
-  let dyn := (cm.dstDyn[k]? >>= (·[i]?)).getD []
+  let dyn := cm.dstDynAt k i
   let dynReads : List Access := dyn.filterMap fun (h, _) => match h with
     | .result e _ => some ⟨ip.resultBuf, .read, [Int.ofNat e]⟩
     | _ => none
@@ -327,11 +348,11 @@ def IProgram.labelFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   | .read k =>
     let slotW : Access := ⟨ip.slotBuf, .write, [k]⟩
     let whole (b : Nat) : List Int := (List.range ip.buffers[b]!.type.numel).map Int.ofNat
-    let dyn := (cm.srcDyn[k]?).getD []
+    let dyn := cm.srcDynAt k
     let dynReads : List Access := dyn.filterMap fun (h, _) => match h with
       | .result e _ => some ⟨ip.resultBuf, .read, [Int.ofNat e]⟩
       | _ => none
-    match (cm.srcLoc[k]?).join, (cm.srcShift[k]?).join with
+    match cm.srcLocAt k, cm.srcShiftAt k with
     -- Shifted at run time (D54, D23): any element of the buffer, and the offsets read.
     | some (b, _), some i => [slotW, ⟨b, .read, whole b⟩, ⟨ip.resultBuf, .read, [Int.ofNat i]⟩] ++ dynReads
     | some (b, q), none =>
@@ -343,11 +364,11 @@ def IProgram.labelFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     slotR :: cm.dstAccess ip k i
   | .xfer k =>
     let slotR : Access := ⟨ip.slotBuf, .read, [k]⟩
-    slotR :: ((List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).flatMap fun i => cm.dstAccess ip k i)
+    slotR :: ((List.range (cm.nDsts k)).flatMap fun i => cm.dstAccess ip k i)
 
 /-- `dstAccess` as ranges: a run-time offset (D54, D23) is the whole buffer, one range. -/
 def ChanModel.dstAccessR (cm : ChanModel) (ip : IProgram) (k i : Nat) : List RAcc :=
-  let dyn := (cm.dstDyn[k]? >>= (·[i]?)).getD []
+  let dyn := cm.dstDynAt k i
   let dynReads : List RAcc := dyn.filterMap fun (h, _) => match h with
     | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
     | _ => none
@@ -375,11 +396,11 @@ def IProgram.labelRFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   | .read k =>
     let slotW : RAcc := ⟨ip.slotBuf, .write, [(Int.ofNat k, Int.ofNat k + 1)]⟩
     let whole (b : Nat) : List (Int × Int) := [(0, (ip.buffers[b]!.type.numel : Int))]
-    let dyn := (cm.srcDyn[k]?).getD []
+    let dyn := cm.srcDynAt k
     let dynReads : List RAcc := dyn.filterMap fun (h, _) => match h with
       | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
       | _ => none
-    match (cm.srcLoc[k]?).join, (cm.srcShift[k]?).join with
+    match cm.srcLocAt k, cm.srcShiftAt k with
     | some (b, _), some i => [slotW, ⟨b, .read, whole b⟩, ⟨ip.resultBuf, .read, [(Int.ofNat i, Int.ofNat i + 1)]⟩] ++ dynReads
     | some (b, q), none =>
       if dyn.isEmpty then [slotW, ⟨b, .read, [(q, q + 1)]⟩] else [slotW, ⟨b, .read, whole b⟩] ++ dynReads
@@ -390,7 +411,7 @@ def IProgram.labelRFp (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     slotR :: cm.dstAccessR ip k i
   | .xfer k =>
     let slotR : RAcc := ⟨ip.slotBuf, .read, [(Int.ofNat k, Int.ofNat k + 1)]⟩
-    slotR :: ((List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).flatMap fun i => cm.dstAccessR ip k i)
+    slotR :: ((List.range (cm.nDsts k)).flatMap fun i => cm.dstAccessR ip k i)
 
 structure LState where
   m : MState
@@ -416,15 +437,15 @@ known before running reach: the footprint of such a read is that extent. -/
 def IProgram.readElem (ip : IProgram) (cm : ChanModel) (s : LState) (k : Nat) :
     Except String Val :=
   let what := s!"the read of element {k}"
-  let b := cm.srcBuf[k]!
+  let b := cm.srcBufAt k
   if s.m.freed.contains b then .error s!"{what}: a buffer it uses was deallocated" else
-  match (cm.srcLoc[k]?).join with
+  match cm.srcLocAt k with
   | none => .ok (zeroOf ip.buffers[b]!.type)
   | some (b', q) =>
-    match dynValue s.m ((cm.srcDyn[k]?).getD []) with
+    match dynValue s.m (cm.srcDynAt k) with
     | none => .error s!"{what}: an offset computed by an event is not known yet"
     | some dshift =>
-      let p := q + dshift + match (cm.srcShift[k]?).join with
+      let p := q + dshift + match cm.srcShiftAt k with
         | some i => s.shifts.getD i 0
         | none => 0
       if p < 0 || p ≥ (ip.buffers[b']!.type.numel : Int) then
@@ -439,7 +460,7 @@ def IProgram.dstPos (ip : IProgram) (cm : ChanModel) (s : LState) (k i : Nat) :
   match cm.dstAt k i with
   | none => .ok none
   | some (b, q₀) =>
-    match dynValue s.m ((cm.dstDyn[k]? >>= (·[i]?)).getD []) with
+    match dynValue s.m (cm.dstDynAt k i) with
     | none => .error s!"{what}: an offset computed by an event is not known yet"
     | some dshift =>
       let q := q₀ + dshift + ((cm.dstShiftAt k i).map (s.shifts.getD · 0)).getD 0
@@ -491,7 +512,7 @@ def IProgram.fireLabel (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
       return s.putMem (mem.insert (b, q) v)
     | .error e => return { s with m := { s.m with fault := some e } }
   | .xfer k =>
-    let n := (cm.dstLoc[k]?.map (·.length)).getD 0
+    let n := cm.nDsts k
     match (List.range n).mapM (ip.dstPos cm s k) with
     | .ok ps =>
       let v := s.slots[k]?.getD .undef
@@ -623,8 +644,8 @@ def ChanModel.chunking (cm : ChanModel) : Chan.Chunking := Id.run do
   let mut pos : Array Nat := Array.replicate n 0
   for k in [0:n] do
     let e := cp.elems[k]!
-    let srcB := (cm.srcLoc[k]?.join).map (·.1)
-    let dstBs := ((cm.dstLoc[k]?).getD []).filterMap (·.map (·.1))
+    let srcB := (cm.srcLocAt k).map (·.1)
+    let dstBs := (cm.dstLocsAt k).filterMap (·.map (·.1))
     let selfCopy := match srcB with | some b => dstBs.contains b | none => false
     let join : Option Nat := match e.prev with
       | some j =>
@@ -853,10 +874,10 @@ def IProgram.runLabelsLenient (ctx : IRContext OpCode) (ip : IProgram) (ca : Cha
 def ChanModel.labelName (cm : ChanModel) (eventAt : Nat → String) : Chan.Label → String
   | .start v => s!"start of {eventAt v}"
   | .finish v => s!"finish of {eventAt v}"
-  | .read k => s!"the read of element {cm.pos[k]!} of {cm.slotName[k]!}"
-  | .push k => s!"element {cm.pos[k]!} of {cm.slotName[k]!} entering the buffer"
-  | .pull k i => s!"element {cm.pos[k]!} of {cm.slotName[k]!} leaving the buffer at slot {i}"
-  | .xfer k => s!"the transfer of element {cm.pos[k]!} of {cm.slotName[k]!}"
+  | .read k => s!"the read of element {cm.posAt k} of {cm.slotNameAt k}"
+  | .push k => s!"element {cm.posAt k} of {cm.slotNameAt k} entering the buffer"
+  | .pull k i => s!"element {cm.posAt k} of {cm.slotNameAt k} leaving the buffer at slot {i}"
+  | .xfer k => s!"the transfer of element {cm.posAt k} of {cm.slotNameAt k}"
 
 end
 

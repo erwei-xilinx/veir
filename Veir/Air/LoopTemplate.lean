@@ -250,10 +250,10 @@ def footprints (ctx : IRContext OpCode) (s : Sample) (trips : Nat → Nat) :
   for k in [0:cm.prog.elems.size] do
     let e := cm.prog.elems[k]!
     if let some src := e.src then
-      let dyn := (cm.srcDyn[k]?).getD []
+      let dyn := cm.srcDynAt k
       for (h, _) in dyn do
         if let .result r _ := h then covered := covered.push (resultRead src r)
-      match (cm.srcLoc[k]?).join, (cm.srcShift[k]?).join with
+      match cm.srcLocAt k, cm.srcShiftAt k with
       | some (b, _), some i =>
         covered := covered.push (resultRead src i)
         if !wholeSeen.contains (src, b, false) then
@@ -265,7 +265,7 @@ def footprints (ctx : IRContext OpCode) (s : Sample) (trips : Nat → Nat) :
       | none, _ => pure ()
     for i in [0:e.dsts.length] do
       if let some (some d) := e.dsts[i]? then
-        let dyn := (cm.dstDyn[k]? >>= (·[i]?)).getD []
+        let dyn := cm.dstDynAt k i
         for (h, _) in dyn do
           if let .result r _ := h then covered := covered.push (resultRead d r)
         match cm.dstAt k i, cm.dstShiftAt k i with

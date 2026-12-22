@@ -667,7 +667,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
       | none => ""
     out := out ++ [s!"  DEADLOCK (proven, Chan.checkH_false): no execution completes; these events never finish: {", ".intercalate (unfinished.map eventAt)}{via}"]
     if let some k := waiting.head? then
-      out := out ++ [s!"  the first element that never moves: element {cm.pos[k]!} of {cm.slotName[k]!}"]
+      out := out ++ [s!"  the first element that never moves: element {cm.posAt k} of {cm.slotNameAt k}"]
     -- Why, when the streams are unbalanced (a fragment of a program, D34).
     let noPut := (List.range cp.elems.size).filter fun k => (cp.elems[k]?.map (·.src.isNone)).getD false
     let noGet := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with

@@ -81,7 +81,7 @@ same value or the same fault. -/
 theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     (r0 : Array (List RAcc)) (s s' : LState) (k : Nat)
     (hfr : s.m.freed = s'.m.freed)
-    (hbuf : ∀ b q, (cm.srcLoc[k]?).join = some (b, q) → b < ip.buffers.size)
+    (hbuf : ∀ b q, cm.srcLocAt k = some (b, q) → b < ip.buffers.size)
     (ha : ∀ x, Chan.lreadsBR (ip.labelRFp ca cm r0) (.read k) x = true → LState.AgreeAt ip s s' x) :
     ip.readElem cm s k = ip.readElem cm s' k := by
   have hslot : ∀ b, b < ip.buffers.size → b ≠ ip.slotBuf := fun b hb h => by
@@ -105,17 +105,17 @@ theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   simp only [hfr]
   split
   · rfl
-  · cases hloc : (cm.srcLoc[k]?).join with
+  · cases hloc : cm.srcLocAt k with
     | none => rfl
     | some bq =>
       obtain ⟨b', q⟩ := bq
       have hb' := hbuf b' q hloc
       simp only
-      obtain ⟨dyn, hdyn⟩ : ∃ d, (cm.srcDyn[k]?).getD [] = d := ⟨_, rfl⟩
+      obtain ⟨dyn, hdyn⟩ : ∃ d, cm.srcDynAt k = d := ⟨_, rfl⟩
       rw [hdyn]
       -- The footprint of this read, as `labelRFp` lists it.
       have hfp : ip.labelRFp ca cm r0 (.read k) =
-          (match (cm.srcShift[k]?).join with
+          (match cm.srcShiftAt k with
             | some i => [⟨ip.slotBuf, .write, [(Int.ofNat k, Int.ofNat k + 1)]⟩,
                 ⟨b', .read, [(0, (ip.buffers[b']!.type.numel : Int))]⟩,
                 ⟨ip.resultBuf, .read, [(Int.ofNat i, Int.ofNat i + 1)]⟩] ++
@@ -130,7 +130,7 @@ theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
                   | .result e _ => some ⟨ip.resultBuf, .read, [(Int.ofNat e, Int.ofNat e + 1)]⟩
                   | _ => none) := by
         simp only [IProgram.labelRFp, hloc, hdyn]
-        cases (cm.srcShift[k]?).join <;> rfl
+        cases cm.srcShiftAt k <;> rfl
       -- Every result a run-time offset reads is in the footprint, when there is one.
       have dynIn : ∀ p ∈ dyn, ∀ e i, p.1 = .result e i →
           Chan.lreadsBR (ip.labelRFp ca cm r0) (.read k) (ip.resultBuf, (e : Int)) = true := by
@@ -148,7 +148,7 @@ theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
           cases hd : dyn with
           | nil => simp [hd] at hp
           | cons _ _ => rfl
-        cases (cm.srcShift[k]?).join with
+        cases cm.srcShiftAt k with
         | some i => simp only [List.mem_append]; exact Or.inr hm
         | none => simp only [hne, Bool.false_eq_true, ↓reduceIte, List.mem_append]; exact Or.inr hm
       rw [dynValue_congr (fun p hp e i he => (resAgree e (dynIn p hp e i he)).1 i)]
@@ -156,7 +156,7 @@ theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
       | none => rfl
       | some d =>
         simp only
-        cases hs : (cm.srcShift[k]?).join with
+        cases hs : cm.srcShiftAt k with
         | some i =>
           have hin : Chan.lreadsBR (ip.labelRFp ca cm r0) (.read k) (ip.resultBuf, (i : Int)) = true := by
             apply lreadsBR_of_mem (a := ⟨ip.resultBuf, .read, [(Int.ofNat i, Int.ofNat i + 1)]⟩) _ rfl rfl
@@ -231,7 +231,7 @@ theorem dstPos_congr (ip : IProgram) (cm : ChanModel) (s s' : LState) (k i : Nat
   | some bq =>
     obtain ⟨b, q₀⟩ := bq
     simp only
-    obtain ⟨dyn, hdyn⟩ : ∃ d, (cm.dstDyn[k]? >>= (·[i]?)).getD [] = d := ⟨_, rfl⟩
+    obtain ⟨dyn, hdyn⟩ : ∃ d, cm.dstDynAt k i = d := ⟨_, rfl⟩
     rw [hdyn]
     have hacc : cm.dstAccessR ip k i =
         (match cm.dstShiftAt k i with
@@ -292,7 +292,7 @@ theorem dstPos_written (ip : IProgram) (cm : ChanModel) (s : LState) (k i b : Na
   | some bq =>
     obtain ⟨b₀, q₀⟩ := bq
     simp only [hat] at h
-    obtain ⟨dyn, hdyn⟩ : ∃ d, (cm.dstDyn[k]? >>= (·[i]?)).getD [] = d := ⟨_, rfl⟩
+    obtain ⟨dyn, hdyn⟩ : ∃ d, cm.dstDynAt k i = d := ⟨_, rfl⟩
     rw [hdyn] at h
     cases hdv : dynValue s.m dyn with
     | none => simp [hdv] at h
@@ -344,13 +344,13 @@ where `dstPos` says for each slot, and changes nothing else, or faults. -/
 theorem fireLabel_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (k : Nat) (h : s.m.fault = none) :
     ip.fireLabel ctx ca cm s (.xfer k) =
-      match (List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).mapM (ip.dstPos cm s k) with
+      match (List.range (cm.nDsts k)).mapM (ip.dstPos cm s k) with
       | .ok ps => { s with m := { s.m with
           mem := (ps.filterMap id).foldl (fun m bq => m.insert bq (s.slots[k]?.getD .undef)) s.m.mem } }
       | .error e => { s with m := { s.m with fault := some e } } := by
   simp only [IProgram.fireLabel, h, Option.isSome_none, Bool.false_eq_true, ↓reduceIte,
     LState.takeMem, LState.putMem]
-  cases (List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).mapM (ip.dstPos cm s k) <;> rfl
+  cases (List.range (cm.nDsts k)).mapM (ip.dstPos cm s k) <;> rfl
 
 theorem slot_agree {ip : IProgram} {s s' : LState} {k : Nat}
     (h : LState.AgreeAt ip s s' (ip.slotBuf, (k : Int))) : s.slots[k]? = s'.slots[k]? := by
@@ -373,7 +373,7 @@ theorem xfer_reads {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0 : Ar
     {s s' : LState} {k : Nat}
     (ha : ∀ x, Chan.lreadsBR (ip.labelRFp ca cm r0) (.xfer k) x = true → LState.AgreeAt ip s s' x) :
     s.slots[k]? = s'.slots[k]? ∧
-      ∀ i, i < (cm.dstLoc[k]?.map (·.length)).getD 0 →
+      ∀ i, i < cm.nDsts k →
         ∀ x, DstDoes ip cm k i .read x → LState.AgreeAt ip s s' x := by
   constructor
   · exact slot_agree (ha _ (lreadsBR_of_mem (a := ⟨ip.slotBuf, .read, [(Int.ofNat k, Int.ofNat k + 1)]⟩)
@@ -465,11 +465,11 @@ theorem read_fp_shape (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     ∃ R : List RAcc, ip.labelRFp ca cm r0 (.read k) =
       ⟨ip.slotBuf, .write, [(Int.ofNat k, Int.ofNat k + 1)]⟩ :: R ∧ ∀ a ∈ R, a.kind = .read := by
   simp only [IProgram.labelRFp]
-  cases (cm.srcLoc[k]?).join with
+  cases cm.srcLocAt k with
   | none => exact ⟨[], rfl, by simp⟩
   | some bq =>
     obtain ⟨b, q⟩ := bq
-    cases (cm.srcShift[k]?).join with
+    cases cm.srcShiftAt k with
     | some i =>
       refine ⟨_, rfl, fun a ha => ?_⟩
       simp only [List.append_eq, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at ha
@@ -512,7 +512,7 @@ theorem read_writes_slot (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
 /-- **The read of a stream element is framed by its footprint** (`LabelFramed`). -/
 theorem labelFramed_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat)
-    (hbuf : ∀ b q, (cm.srcLoc[k]?).join = some (b, q) → b < ip.buffers.size) :
+    (hbuf : ∀ b q, cm.srcLocAt k = some (b, q) → b < ip.buffers.size) :
     LabelFramed ctx ip ca cm r0 (.read k) where
   outside s hf hfire x hx := by
     rw [fireLabel_read ctx ip ca cm s k hf] at hfire ⊢
@@ -559,7 +559,7 @@ theorem dst_write_cases {ip : IProgram} {cm : ChanModel} {s : LState} {k i b : N
   | some bq =>
     obtain ⟨b₀, q₀⟩ := bq
     simp only [hat] at hpos
-    obtain ⟨dyn, hdyn⟩ : ∃ d, (cm.dstDyn[k]? >>= (·[i]?)).getD [] = d := ⟨_, rfl⟩
+    obtain ⟨dyn, hdyn⟩ : ∃ d, cm.dstDynAt k i = d := ⟨_, rfl⟩
     rw [hdyn] at hpos
     unfold ChanModel.dstAccessR at ha
     simp only [hat, hdyn] at ha
@@ -795,13 +795,13 @@ theorem labelRFp_xfer (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
     (r0 : Array (List RAcc)) (k : Nat) :
     ip.labelRFp ca cm r0 (.xfer k) =
       ⟨ip.slotBuf, .read, [(Int.ofNat k, Int.ofNat k + 1)]⟩ ::
-        (List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).flatMap fun i => cm.dstAccessR ip k i := rfl
+        (List.range (cm.nDsts k)).flatMap fun i => cm.dstAccessR ip k i := rfl
 
 /-- What a broadcast write writes, by its footprint, is what `dstAccessR` writes at some slot. -/
 theorem xfer_writes_iff {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0 : Array (List RAcc)}
     {k : Nat} {x : Loc} :
     Chan.lwritesBR (ip.labelRFp ca cm r0) (.xfer k) x = true ↔
-      ∃ i, i < (cm.dstLoc[k]?.map (·.length)).getD 0 ∧ DstDoes ip cm k i .write x := by
+      ∃ i, i < cm.nDsts k ∧ DstDoes ip cm k i .write x := by
   rw [lwritesBR_iff, labelRFp_xfer]
   constructor
   · rintro ⟨a, ha, hk, hb, hx⟩
@@ -821,7 +821,7 @@ theorem labelFramed_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
     LabelFramed ctx ip ca cm r0 (.xfer k) where
   outside s hf hfire x hx := by
     rw [fireLabel_xfer ctx ip ca cm s k hf] at hfire ⊢
-    cases hm : (List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).mapM (ip.dstPos cm s k) with
+    cases hm : (List.range (cm.nDsts k)).mapM (ip.dstPos cm s k) with
     | error e => simp [hm] at hfire
     | ok ps =>
       simp only
@@ -850,7 +850,7 @@ theorem labelFramed_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
     rw [fireLabel_xfer ctx ip ca cm s k hf, fireLabel_xfer ctx ip ca cm s' k hf',
       mapM_congr_except (fun i hi => dstPos_congr ip cm s s' k i hfr (hall i (List.mem_range.mp hi))),
       hslot]
-    cases hm : (List.range ((cm.dstLoc[k]?.map (·.length)).getD 0)).mapM (ip.dstPos cm s' k) with
+    cases hm : (List.range (cm.nDsts k)).mapM (ip.dstPos cm s' k) with
     | error e => exact ⟨rfl, hfr, fun h => by simp at h⟩
     | ok ps =>
       refine ⟨by simp [hf, hf'], hfr, fun _ x hx => ?_⟩

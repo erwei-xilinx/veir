@@ -282,16 +282,42 @@ def toRuntime? : Val → Option RuntimeValue
   | .rv r => some r
   | _ => none
 
-/-- A deterministic stand-in for what an uninterpreted op computes from its inputs (D22). -/
-def opaqueOf (op : OperationPtr) (inputs : List Val) (salt : Nat) : Val :=
-  .opaque op.id (hash (", ".intercalate (inputs.map showVal) ++ s!"#{salt}"))
+/-- What an op computes, independent of where it is in the IR: its name, properties, attributes
+and result types. Opaque values are named by it, so that the same op on the same inputs gives the
+same value in two versions of a design, and in each core that runs it (T16). -/
+def stableOpId (ctx : IRContext OpCode) (o : OperationPtr) : Nat :=
+  -- A memref type without its memory space: a cast between spaces names the same buffer (T16).
+  let dropSpace (t : String) : String :=
+    if !t.startsWith "memref<" || !t.endsWith ">" then t else
+    let inner := ((t.drop 7).dropEnd 1).toString
+    let parts := inner.splitOn ", "
+    match parts.getLast? with
+    | some last =>
+      let n := (last.splitOn " : ").head!
+      if parts.length > 1 && !n.isEmpty && n.all Char.isDigit then
+        s!"memref<{", ".intercalate parts.dropLast}>"
+      else t
+    | none => t
+  let ty := o.getOpType! ctx
+  let props := (Properties.toAttrDict ty (o.getProperties! ctx ty)).toArray.map
+    fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let attrs := (o.getAttributes! ctx).entries.map fun (k, v) => s!"{String.fromUTF8! k}={Attribute.toString v}"
+  let tys := (List.range (o.getNumResults! ctx)).map fun i =>
+    dropSpace (typeString ((ValuePtr.opResult ⟨o, i⟩).getType! ctx))
+  (hash s!"{opName ctx o}|{(props.qsort (· < ·)).toList}|{attrs.toList}|{tys}").toNat
+
+/-- A deterministic stand-in for what an uninterpreted op computes from its inputs (D22). `id` is
+the op's `stableOpId`, so that a pass that only adds tokens around the op leaves the value as it
+was. -/
+def opaqueOf (id : Nat) (inputs : List Val) (salt : Nat) : Val :=
+  .opaque id (hash (", ".intercalate (inputs.map showVal) ++ s!"#{salt}"))
 
 /-- The inputs of an uninterpreted op, hashed once (`opaqueOfH`). -/
 def hashInputs (inputs : List Val) : UInt64 := inputs.foldl (fun h v => mixHash h (hash (showVal v))) 7
 
 /-- `opaqueOf` from hashed inputs: for an op writing many positions from the same inputs, which
 would otherwise hash all of them once per position. -/
-def opaqueOfH (op : OperationPtr) (h : UInt64) (salt : Nat) : Val := .opaque op.id (mixHash h (hash salt))
+def opaqueOfH (id : Nat) (h : UInt64) (salt : Nat) : Val := .opaque id (mixHash h (hash salt))
 
 /-- The value written to a padded position (D20). -/
 def zeroOf (t : MemRefType) : Val :=

@@ -443,7 +443,7 @@ def evalHostArith (ctx : IRContext OpCode) (op : OperationPtr) (env : Std.HashMa
       -- VeIR's arith computes on integers only: a float result is an opaque value (D22).
       if !isIntegerResult ctx op then
         for i in [0:op.getNumResults! ctx] do
-          env := env.insert (.opResult ⟨op, i⟩) (.val (opaqueOf op [] i))
+          env := env.insert (.opResult ⟨op, i⟩) (.val (opaqueOf (stableOpId ctx op) [] i))
       else throw e
   | none =>
     for i in [0:op.getNumResults! ctx] do
@@ -1078,7 +1078,7 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
         else env ← evalHostArith ctx op env
       else if name == "veir.opaque_constant" then
         -- A non-integer constant (VEIR-004): an opaque value (D22).
-        env := env.insert (.opResult ⟨op, 0⟩) (.val (opaqueOf op [] 0))
+        env := env.insert (.opResult ⟨op, 0⟩) (.val (opaqueOf (stableOpId ctx op) [] 0))
       else if name == "scf.if" || name == "affine.if" || name == "scf.index_switch" then
         env ← branchInstance ctx op env path
       else if name == "air.universe.alloc" then
@@ -2389,9 +2389,9 @@ def execArith (ctx : IRContext OpCode) (st : ExecSt) (inner : OperationPtr) (ins
     | .error m =>
       if isIntegerResult ctx inner then .error m
       -- A float result: opaque (D22).
-      else .ok { st with vals := insertResults st.vals inner nRes fun i => some (opaqueOf inner ins.toList i) }
+      else .ok { st with vals := insertResults st.vals inner nRes fun i => some (opaqueOf (stableOpId ctx inner) ins.toList i) }
   | none =>
-    let r : Val := if ins.any (· == .undef) then .undef else opaqueOf inner ins.toList 0
+    let r : Val := if ins.any (· == .undef) then .undef else opaqueOf (stableOpId ctx inner) ins.toList 0
     .ok { st with vals := insertResults st.vals inner nRes fun _ => some r }
 
 def execAffineApply (ctx : IRContext OpCode) (st : ExecSt) (inner : OperationPtr) (ins : Array Val) :
@@ -2449,12 +2449,13 @@ def IProgram.execElementwise (ctx : IRContext OpCode) (ip : IProgram)
       let (b, ps) := bpos[o]!
       ps.toList.map fun q => st.mem[(b, q)]?.getD .undef
     let h := hashInputs readVals
+    let oid := stableOpId ctx inner
     let writes := ((writtenOperands ctx inner).toList.filterMap (bpos[·]?)).flatMap fun (b, ps) =>
       ps.toList.map (b, ·)
     .ok { st with
       vals := insertResults st.vals inner (inner.getNumResults! ctx) (fun i =>
-        if notMemRefResult ctx inner i then some (opaqueOfH inner h (1000000 + i)) else none),
-      mem := insertAll st.mem writes (fun (_, q) => opaqueOfH inner h q.toNat) }
+        if notMemRefResult ctx inner i then some (opaqueOfH oid h (1000000 + i)) else none),
+      mem := insertAll st.mem writes (fun (_, q) => opaqueOfH oid h q.toNat) }
 
 /-- Whether a `memref.copy` is between whole buffers, both known. -/
 def IProgram.wholeCopy (ctx : IRContext OpCode) (ip : IProgram) (inner : OperationPtr)
@@ -2497,12 +2498,13 @@ def IProgram.execOther (ctx : IRContext OpCode) (ip : IProgram) (v : Nat)
       let readVals := ins.toList ++ (bufs.filter (!unread.contains ·)).toList.flatMap fun b =>
         (ip.placesOf b).map fun q => st.mem[(b, q)]?.getD .undef
       let h := hashInputs readVals
+      let oid := stableOpId ctx inner
       let writes := (writtenBuffers ctx inner bufOf).toList.flatMap fun b =>
         (ip.placesOf b).map (b, ·)
       .ok { st with
         vals := insertResults st.vals inner (inner.getNumResults! ctx) (fun i =>
-          if notMemRefResult ctx inner i then some (opaqueOfH inner h (1000000 + i)) else none),
-        mem := insertAll st.mem writes (fun (_, q) => opaqueOfH inner h q.toNat) }
+          if notMemRefResult ctx inner i then some (opaqueOfH oid h (1000000 + i)) else none),
+        mem := insertAll st.mem writes (fun (_, q) => opaqueOfH oid h q.toNat) }
 
 /-- One op of event `v`'s body (`finishExecute`), on state `s` before the body ran: the state
 after it, or why it faults. -/

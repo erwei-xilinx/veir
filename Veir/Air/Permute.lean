@@ -663,6 +663,16 @@ theorem valid_serialize {p : Prog} {ch : Chunking} (hv : Valid p ch) (I : Iters)
 theorem validB_serialize (p : Prog) (ch : Chunking) (I : Iters) (pos : Node → Nat) :
     validB (serialize p I pos) ch = validB p ch := rfl
 
+/-- `d80_free_chunked`, for a chunking known valid (`Valid`, not checked by `validB`). -/
+theorem d80_free_chunkedV {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc : List Label}
+    {I : Iters} {anc : Label → Nat} {ρ : Node → Nat} (hv : Valid p ch)
+    (hc : checkH (chunked p ch) idx tc = some true) (hin : I.InRange p.graph.size)
+    (hok : gssOkB (chunked p ch) I tc anc ρ = true) (pos : Node → Nat) :
+    ∃ t' G', Run (serialize p I pos) [] t' G' ∧ Done (serialize p I pos) G' := by
+  have h := d80_free hc hin hok pos
+  rw [← chunked_serialize] at h
+  exact (completes_iff (valid_serialize hv I pos)).mp h
+
 /-- **D80, no deadlock, on chunked transfers**: the same, checked on the chunked program. -/
 theorem d80_free_chunked {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc : List Label}
     {I : Iters} {anc : Label → Nat} {ρ : Node → Nat} (hv : validB p ch = true)
@@ -679,6 +689,14 @@ theorem d80_deadlock {p : Prog} {idx : Array (List Nat)} {t : List Label} {I : I
     {pos : Node → Nat} (hc : checkH (serialize p I pos) idx t = some false) :
     ¬ ∃ t' G', Run (serialize p I pos) [] t' G' ∧ Done (serialize p I pos) G' :=
   checkH_false hc
+
+/-- `d80_deadlock_chunked`, for a chunking known valid (`Valid`, not checked by `validB`). -/
+theorem d80_deadlock_chunkedV {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc : List Label}
+    {I : Iters} {pos : Node → Nat} (hv : Valid p ch)
+    (hc : checkH (serialize (chunked p ch) I pos) idx tc = some false) :
+    ¬ ∃ t' G', Run (serialize p I pos) [] t' G' ∧ Done (serialize p I pos) G' := by
+  rw [← chunked_serialize] at hc
+  exact fun h => checkH_false hc ((completes_iff (valid_serialize hv I pos)).mpr h)
 
 theorem d80_deadlock_chunked {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc : List Label}
     {I : Iters} {pos : Node → Nat} (hv : validB p ch = true)

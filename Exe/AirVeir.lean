@@ -10,6 +10,7 @@ import Veir.Air.LoopTemplate
 import Veir.Air.LoopDeadGen
 import Veir.Air.TokRace
 import Veir.Air.Permute
+import Veir.Air.GlueBlock
 import Veir.Air.Derive
 import Veir.Air.ArgSplit
 -- Proofs no command uses: imported so that every build checks them.
@@ -311,6 +312,8 @@ def unkilledAllocs (ctx : IRContext OpCode) (ip : IProgram) : List OperationPtr 
   let mut out : List OperationPtr := []
   for o in orders do
     let .ok cm := ip.chanModel ca o | return all
+    -- D72's check is on the element program.
+    if cm.nElems > maxElems then return all
     let fp := ip.labelRFp ca cm fps0
     let cv := cm.verdict fp (checkRaces := false)
     if cv.completes != some true then return all
@@ -411,7 +414,6 @@ event footprints. -/
 def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array (List RAcc)) :
     List (Nat × Nat) × (Nat → List RAcc) := Id.run do
   let p := ip.prog
-  let cp := cm.prog
   let n := p.graph.size
   -- D82: events ordered only through a channel are not ordered. Every conflicting pair, other
   -- than the two ends of a transfer, needs a token path (TokRace.tokRaceFree_of_tokRaceFreeB).
@@ -427,11 +429,8 @@ def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array 
   let compacted := raw.map compactAcc
   let fpE : Nat → List RAcc := fun v => compacted[v]?.getD []
   -- The two ends of each transfer, from one element per chunk of elements that share them.
-  let ch := cm.chunking
-  let reps : List Chan.Elem :=
-    if ch.members.size < cp.elems.size && Chan.validB cp ch then
-      ch.members.toList.filterMap fun m => m[0]? >>= fun k => cp.elems[k]?
-    else cp.elems.toList
+  -- Every element has its block's put and gets.
+  let reps : List Chan.Elem := cm.blocks.toList.map fun b => ⟨b.src, b.dsts, none, b.buffered⟩
   let mut endsSet : Std.HashSet (Nat × Nat) := {}
   for e in reps do
     if let some sEv := e.src then
@@ -472,7 +471,12 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       let cm ← match ip.chanModel ca o with
         | .ok cm => pure cm
         | .error e => do header := header <|> some s!"not covered: {e}"; continue
-      let cv := cm.verdict (ip.labelRFp ca cm fps0)
+      let cv := ip.blockVerdict ca cm fps0
+      if let some why := cv.refused then
+        header := header <|> some s!"not covered: {why}{tag}"; continue
+      if cv.completes == some true && cm.nElems > maxElems then
+        header := header <|> some s!"not covered: more than {maxElems} elements in transfers: too large to run element by element{tag}"
+        continue
       match cv.completes with
       | some false => header := header <|> some s!"deadlocks{tag} (see `races`)"
       | none => header := header <|> some s!"internal error: the proposed execution failed its check{tag}"
@@ -481,7 +485,8 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
         if !outcomes.any (·.1 == first) then outcomes := outcomes ++ [(first, tag)]
         if cv.raceFree then
           let d82 := (d82Races ip ca cm fps0).1
-          let thm := if cv.chunks.isSome then "Chan.outcome_uniqueCR, on chunks" else "Chan.outcome_uniqueR"
+          let thm := if cv.ctrace.isSome then "blocks_outcome, on chunks"
+            else if cv.chunks.isSome then "Chan.outcome_uniqueCR, on chunks" else "Chan.outcome_uniqueR"
           if d82.isEmpty then
             lines := lines ++ [s!"  race-free: every execution ends with this memory ({thm}){tag}"]
           else
@@ -608,10 +613,14 @@ def d80Lines (ip : IProgram) (cm : ChanModel) : List String := Id.run do
   if ev.isEmpty then return []
   let nodes := (ev.flatMap I.it).eraseDups
   let loops := (nodes.map (·.1)).eraseDups.length
-  let cp := cm.prog
-  let ch := cm.chunking
-  let useChunks := ch.members.size < cp.elems.size && Chan.validB cp ch && Chan.wfB cp
-  let q := if useChunks then Chan.chunked cp ch else cp
+  -- On blocks (`Chan.chunked_expand`, `Chan.valid_expand`), else the element program's chunking.
+  let onBlocks := cm.blockRouteB ip
+  let useChunks := onBlocks || (cm.nElems ≤ maxElems &&
+    (let cp := cm.prog; let ch := cm.chunking
+     ch.members.size < cp.elems.size && Chan.validB cp ch && Chan.wfB cp))
+  if !useChunks && cm.nElems > maxElems then return []
+  let q := if onBlocks then Chan.chunkProg cm.graph cm.blocks
+    else if useChunks then Chan.chunked cm.prog cm.chunking else cm.prog
   let idx := Chan.buildIndex q
   let t := Chan.genTrace q idx
   if Chan.checkH q idx t != some true then return []
@@ -619,7 +628,7 @@ def d80Lines (ip : IProgram) (cm : ChanModel) : List String := Id.run do
   let ancM := d80Anc q t track
   let anc : Chan.Label → Nat := fun l => ancM.getD l 0
   let edges := d80Edges n I anc
-  let thmF := if useChunks then "Chan.d80_free_chunked" else "Chan.d80_free"
+  let thmF := if onBlocks then "Chan.d80_free_chunkedV, Chan.valid_expand" else if useChunks then "Chan.d80_free_chunked" else "Chan.d80_free"
   match d80Ranks nodes (edges.map fun (a, b, _) => (a, b)) with
   | some r =>
     if Chan.gssOkB q I t anc (fun x => r.getD x 0) then
@@ -627,7 +636,8 @@ def d80Lines (ip : IProgram) (cm : ChanModel) : List String := Id.run do
     else
       return [s!"  internal error: the D80 certificate does not check"]
   | none =>
-    let thmD := if useChunks then "Chan.d80_deadlock_chunked" else "Chan.d80_deadlock"
+    let thmD := if onBlocks then "Chan.d80_deadlock_chunkedV, Chan.valid_expand"
+      else if useChunks then "Chan.d80_deadlock_chunked" else "Chan.d80_deadlock"
     for pos in d80Orders nodes (d80Cycle edges) do
       let qs := Chan.serialize q I pos
       let idx' := Chan.buildIndex qs
@@ -647,48 +657,60 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
   let p := ip.prog
   let _ := ctx
   let mut out : List String := []
-  let cp := cm.prog
   let labelAt := cm.labelName eventAt
   let fp := ip.labelRFp ca cm fps0
-  let cv := cm.verdict fp
+  let cv := ip.blockVerdict ca cm fps0
+  if let some why := cv.refused then return [s!"  not covered: {why}"]
+  -- On blocks, counts are per block; the element program is not built.
+  let onBlocks := cv.ctrace.isSome
   match cv.completes with
   | none => out := out ++ ["  internal error: the proposed execution failed its check"]
   | some false =>
-    -- Built here only: the trace has one label per element.
-    let fired : Std.HashSet Chan.Label := Std.HashSet.ofList cv.trace.get
+    let fired : Std.HashSet Chan.Label := match cv.ctrace with
+      | some tc => Std.HashSet.ofList tc
+      | none => Std.HashSet.ofList cv.trace.get
     let unfinished := (List.range p.events.size).filter fun v => !fired.contains (.finish v)
-    let waiting := (List.range cp.elems.size).filter fun k =>
-      match cp.elems[k]? with
-      | some e => (List.range e.dsts.length).any (fun i => e.dsts[i]?.join.isSome && !Chan.gotH fired k i) ||
-          e.src.isSome && !Chan.sentH fired k
-      | none => false
+    let firstWaiting : Option Nat := if onBlocks then (cm.waitingBlocks fired).2 else
+      let cp := cm.prog
+      ((List.range cp.elems.size).filter fun k =>
+        match cp.elems[k]? with
+        | some e => (List.range e.dsts.length).any (fun i => e.dsts[i]?.join.isSome && !Chan.gotH fired k i) ||
+            e.src.isSome && !Chan.sentH fired k
+        | none => false).head?
     let via := match cv.chunks with
-      | some (n, m) => s!" [on {n} chunks of {m} elements: Chan.chunked_deadlock]"
+      | some (n, m) => s!" [on {n} chunks of {m} elements: {if onBlocks then "blocks_deadlock" else "Chan.chunked_deadlock"}]"
       | none => ""
     out := out ++ [s!"  DEADLOCK (proven, Chan.checkH_false): no execution completes; these events never finish: {", ".intercalate (unfinished.map eventAt)}{via}"]
-    if let some k := waiting.head? then
+    if let some k := firstWaiting then
       out := out ++ [s!"  the first element that never moves: element {cm.posAt k} of {cm.slotNameAt k}"]
     -- Why, when the streams are unbalanced (a fragment of a program, D34).
-    let noPut := (List.range cp.elems.size).filter fun k => (cp.elems[k]?.map (·.src.isNone)).getD false
-    let noGet := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with
-      | some e => e.src.isSome && !e.buffered && e.dsts.any (·.isNone)
-      | none => false
-    if !noPut.isEmpty then
-      out := out ++ [s!"  note: {noPut.length} element(s) that gets wait for no put provides"]
-    if !noGet.isEmpty then
-      out := out ++ [s!"  note: {noGet.length} element(s) of puts no get takes (D34, D75)"]
+    let (noPut, noGet) := if onBlocks then
+        (cm.countBlocks (·.src.isNone), cm.countBlocks fun b => b.src.isSome && !b.buffered && b.dsts.any (·.isNone))
+      else
+        let cp := cm.prog
+        (((List.range cp.elems.size).filter fun k => (cp.elems[k]?.map (·.src.isNone)).getD false).length,
+         ((List.range cp.elems.size).filter fun k => match cp.elems[k]? with
+          | some e => e.src.isSome && !e.buffered && e.dsts.any (·.isNone)
+          | none => false).length)
+    if noPut > 0 then
+      out := out ++ [s!"  note: {noPut} element(s) that gets wait for no put provides"]
+    if noGet > 0 then
+      out := out ++ [s!"  note: {noGet} element(s) of puts no get takes (D34, D75)"]
   | some true =>
     let via := match cv.chunks with
-      | some (n, m) => s!" [on {n} chunks of {m} elements: Chan.chunked_soundR]"
+      | some (n, m) => s!" [on {n} chunks of {m} elements: {if onBlocks then "blocks_sound" else "Chan.chunked_soundR"}]"
       | none => ""
     out := out ++ [s!"  no deadlock (proven, Chan.checkH_true): an execution completes, and every execution can (Chan.completes_from_anywhere){via}"]
     out := out ++ d80Lines ip cm
     -- D81, D75: elements of synchronous puts no get takes are left in the channel: an error.
-    let left := (List.range cp.elems.size).filter fun k => match cp.elems[k]? with
-      | some e => e.src.isSome && e.buffered && e.dsts.any (·.isNone)
-      | none => false
-    if !left.isEmpty then
-      out := out ++ [s!"  error: {left.length} element(s) of synchronous puts are never got: data left in the channel (D75, D81)"]
+    let left := if onBlocks then cm.countBlocks fun b => b.src.isSome && b.buffered && b.dsts.any (·.isNone)
+      else
+        let cp := cm.prog
+        ((List.range cp.elems.size).filter fun k => match cp.elems[k]? with
+          | some e => e.src.isSome && e.buffered && e.dsts.any (·.isNone)
+          | none => false).length
+    if left > 0 then
+      out := out ++ [s!"  error: {left} element(s) of synchronous puts are never got: data left in the channel (D75, D81)"]
     let arr := if cv.witnesses.isEmpty then #[] else cv.trace.get.toArray
     let mut seen : Std.HashSet (Nat × Nat × String) := {}
     if !cv.raceFree && cv.witnesses.isEmpty then
@@ -1074,6 +1096,7 @@ def cmdFraming (args : Args) (file : String) : IO Bool := do
     let mut issues : List String := []
     for o in orders do
       let .ok cm := ip.chanModel ca o | continue
+      if cm.nElems > maxElems then continue
       let fp := ip.labelRFp ca cm fps0
       let cv := cm.verdict fp (checkRaces := false)
       if cv.completes != some true then continue
@@ -1127,6 +1150,8 @@ def cmdOutcome (args : Args) (file : String) : IO Unit := do
       let cm ← match ip.chanModel ca o with
         | .ok cm => pure cm
         | .error e => do bad := bad <|> some s!"not covered: {e}"; continue
+      if cm.nElems > maxElems then
+        bad := bad <|> some s!"not covered: more than {maxElems} elements in transfers"; continue
       let cv := cm.verdict (fun _ => []) (checkRaces := false)
       match cv.completes with
       | some true =>

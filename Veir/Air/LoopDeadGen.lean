@@ -175,6 +175,8 @@ def streamsOf (s : LoopTemplate.Sample) : Except String (Array DStream) := do
   let orders ← ip.putOrders ca
   if orders.length != 1 then throw "more than one order of puts (D52)"
   let cm ← ip.chanModel ca orders.head!
+  if cm.starts.back?.getD 0 > maxElems then
+    throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
   let elems := cm.prog.elems
   -- Chains of elements: each stream's elements in order.
   let mut next : Std.HashMap Nat Nat := {}

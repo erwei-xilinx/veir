@@ -684,6 +684,64 @@ theorem blocks_outcome {V : Type} (ip : IProgram) (ca : ChanAnalysis) (cm : Chan
     funext (expandL_chunkingOf cm.blocks)
   rw [hf]
 
+/-! ### Using the blocks -/
+
+/-- How many elements the blocks have. -/
+def ChanModel.nElems (cm : ChanModel) : Nat := cm.starts.back?.getD 0
+
+/-- The checks `blocks_sound`, `blocks_deadlock` and `blocks_outcome` take of the model, and
+whether chunks are fewer than elements. -/
+def ChanModel.blockRouteB (cm : ChanModel) (ip : IProgram) : Bool :=
+  cm.blocks.size < cm.nElems && Chan.blocksOkB cm.blocks && Chan.blocksWfB cm.graph cm.blocks &&
+    cm.blocksSaneB && cm.sidesRealB ip.buffers.size
+
+/-- The verdicts on the blocks (`blocks_sound`, `blocks_deadlock`); the element model
+(`ChanModel.verdict`) when the blocks do not decide and it is not too large. -/
+def IProgram.blockVerdict (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
+    (checkRaces := true) : ChanVerdict :=
+  let fp := ip.labelRFp ca cm r0
+  let n := cm.nElems
+  let tooLarge : ChanVerdict :=
+    { trace := Thunk.pure [], completes := none, raceFree := false, witnesses := [],
+      refused := some s!"more than {maxElems} elements in transfers, and the chunked model does not decide; too large for the element model" }
+  let elems : ChanVerdict := if n ≤ maxElems then cm.verdict fp checkRaces else tooLarge
+  if !cm.blockRouteB ip then elems else
+  let pc := Chan.chunkProg cm.graph cm.blocks
+  let idx := Chan.buildIndex pc
+  let tc := Chan.genTrace pc idx
+  let c := Chan.checkH pc idx tc
+  let st := cm.starts
+  let bs := cm.blocks
+  let t : Thunk (List Chan.Label) := Thunk.mk fun _ => tc.flatMap (bexpandL bs st)
+  let chunks := some (cm.blocks.size, n)
+  if c == some true && checkRaces then
+    let bfp := ip.blockRFp ca cm r0
+    if ip.blockCondB cm.blocks bfp tc && Chan.racesOkRangeE pc idx bfp tc then
+      { trace := t, completes := c, raceFree := true, witnesses := [], chunks, ctrace := some tc }
+    -- Races to name, or a condition the blocks cannot show: element by element.
+    else elems
+  else if c == some true || c == some false then
+    { trace := t, completes := c, raceFree := true, witnesses := [], chunks, ctrace := some tc }
+  else elems
+
+/-- The elements of the blocks not in `fired`, chunked labels: their count, and the first. -/
+def ChanModel.waitingBlocks (cm : ChanModel) (fired : Std.HashSet Chan.Label) : Nat × Option Nat := Id.run do
+  let mut n := 0
+  let mut first : Option Nat := none
+  for c in [0:cm.blocks.size] do
+    let b := cm.blocks[c]!
+    let got := (List.range b.dsts.length).all fun i => b.dsts[i]?.join.isNone ||
+      fired.contains (.pull c i) || fired.contains (.xfer c)
+    let sent := b.src.isNone || fired.contains (.push c) || fired.contains (.xfer c)
+    if !(got && sent) then
+      n := n + b.len
+      if first.isNone then first := some (cm.starts[c]?.getD 0)
+  return (n, first)
+
+/-- How many elements of the blocks satisfy `f`, a property of their block. -/
+def ChanModel.countBlocks (cm : ChanModel) (f : Chan.Block → Bool) : Nat :=
+  cm.blocks.foldl (fun n b => if f b then n + b.len else n) 0
+
 end
 
 end Veir.Air

@@ -164,8 +164,8 @@ def IProgram.putOrders (ip : IProgram) (ca : ChanAnalysis) (limit : Nat := 64) :
       throw s!"more than {limit} orders of puts across the program's streams (D52); too many to check one by one"
   return choices
 
-/-- The most elements the element model is built for: past it, building it and checking it take
-minutes and gigabytes, so the function is refused at once (as `maxEvents`). -/
+/-- The most elements the element model is checked or run on: past it, that takes minutes and
+gigabytes. The model is built by blocks whatever its size; only what needs elements is refused. -/
 def maxElems : Nat := 4000000
 
 /-- Where a block of a segment starts: at the segment's start, and, when members join (buffered,
@@ -245,8 +245,6 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         gs := gs + n
       grs := grs.push (gr, gs)
     let total := grs.foldl (fun acc (_, gs) => max acc gs) ps
-    if nElems + total > maxElems then
-      throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
     nElems := nElems + total
     -- Segments: where the put and every slot's get stay the same.
     let mut cuts : Array Nat := #[0]
@@ -275,8 +273,6 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     let some (sb, sp, db, dp) := ip.staticDmaPat v | continue
     dmaEvents := dmaEvents.insert v
     let cnt := dp.count
-    if nElems + cnt > maxElems then
-      throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
     nElems := nElems + cnt
     let name := s!"event {v}{pathStr ip.ctxs[v]!.path} (air.dma_memcpy_nd)"
     (blocks, bm) := pushSeg blocks bm true 0 cnt (some v) [some v] false name
@@ -646,6 +642,10 @@ structure ChanVerdict where
   /-- For each witness, the theorem that proves another complete execution fires it the other way
   round (from its certificate, `Chan.certify`). -/
   witnessThms : List String := []
+  /-- No verdict: why (the program is too large for what was asked). -/
+  refused : Option String := none
+  /-- On blocks (`IProgram.blockVerdict`): the chunked execution, one label per block. -/
+  ctrace : Option (List Chan.Label) := none
 
 /-- Phase 1: consecutive elements of a stream that one put sends to the same gets, all buffered or
 all not, are one chunk, unless an element reads the buffer it writes (the chunk condition would

@@ -38,6 +38,8 @@ def IProgram.proposeValues (ctx : IRContext OpCode) (ip : IProgram) :
   let orders ← ip.putOrders ca
   let some o := orders.head? | throw "no order of puts"
   let cm ← ip.chanModel ca o
+  if cm.starts.back?.getD 0 > maxElems then
+    throw s!"more than {maxElems} elements in transfers; too large to run element by element"
   let t := cm.someTrace
   let s := ip.runLabelsLenient ctx ca cm t
   let mut out : List (ResultKey × Int) := []
@@ -132,6 +134,9 @@ partial def instantiateRunning (ctx : IRContext OpCode) (func : OperationPtr) (s
     let mut why : Option String := none
     for o in orders do
       let cm ← ip.chanModel ca o
+      if cm.starts.back?.getD 0 > maxElems then
+        why := why <|> some s!"more than {maxElems} elements in transfers: too large to run element by element"
+        continue
       let fp := ip.labelRFp ca cm fps0
       let cv := cm.verdict fp
       if cv.completes != some true then

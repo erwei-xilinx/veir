@@ -23,7 +23,7 @@
 
 // One outcome, but the order comes only from the channel (D82).
 // INTERP-LABEL: @signalled_read: %arg0 = [1000 : i32, 1001 : i32, 1002 : i32, 1003 : i32]
-// INTERP-NEXT:  every execution ends with this memory (Chan.outcome_uniqueCR, on chunks), but 1 pair(s) of events are ordered only through a channel: races under D82
+// INTERP-NEXT:  every execution ends with this memory (blocks_outcome, on chunks), but 1 pair(s) of events are ordered only through a channel: races under D82
 // INTERP-LABEL: @unsignalled_read:
 // INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently
 // INTERP-LABEL: @translate_read: %arg0 = [1000 : i32, 1001 : i32, 1002 : i32, 1003 : i32]

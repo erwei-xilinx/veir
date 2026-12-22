@@ -25,6 +25,6 @@
 // INTERP-LABEL: @shift_down: %arg0 = [1 : i32, 2 : i32, 2 : i32, 3 : i32]
 // INTERP-NEXT:  race-free: every execution ends with this memory
 // INTERP-LABEL: @reuse_after_get:
-// INTERP-NEXT:  every execution ends with this memory (Chan.outcome_uniqueCR, on chunks), but 1 pair(s) of events are ordered only through a channel: races under D82
+// INTERP-NEXT:  every execution ends with this memory (blocks_outcome, on chunks), but 1 pair(s) of events are ordered only through a channel: races under D82
 // INTERP-LABEL: @reuse_unordered:
 // INTERP-NEXT:  races (see `races`); an execution with {{.*}} ends differently

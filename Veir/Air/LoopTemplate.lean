@@ -230,6 +230,8 @@ def footprints (ctx : IRContext OpCode) (s : Sample) (trips : Nat → Nat) :
   let orders ← ip.putOrders ca
   let some o := orders.head? | throw "no order of puts"
   let cm ← ip.chanModel ca o
+  if cm.starts.back?.getD 0 > maxElems then
+    throw s!"more than {maxElems} elements in transfers; the program is too large for the element model"
   let (fps0, _) := ip.footprints ctx
   let fp := ip.labelFp ca cm fps0
   let nTB := s.tbufLoops.size

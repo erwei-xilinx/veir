@@ -337,6 +337,159 @@ theorem wfB_expand (g : DepGraph) (h : blocksWfB g bs = true) : wfB (expand bs g
     | none => simp
     | some d => simp at hx'; exact decide_eq_true hx'
 
+/-! ### Computing the element program without recomputing each block's start -/
+
+variable (bs) in
+/-- `mkElem` with the block's first element given: a previous block that is the one before is
+found from it. -/
+def mkElemFast (c start a : Nat) : Elem :=
+  let b := bs[c]!
+  ⟨b.src, b.dsts,
+    if a = 0 then b.prev.map (fun c' => if c' + 1 = c then start - 1 else blast bs c')
+    else some (start + a - 1), b.buffered⟩
+
+theorem blast_eq_succ (c : Nat) : blast bs c = bstart bs (c + 1) - 1 := by
+  simp [blast, bstart_succ]
+
+theorem mkElemFast_eq {c a : Nat} : mkElemFast bs c (bstart bs c) a = mkElem bs c a := by
+  simp only [mkElemFast, mkElem]
+  congr 1
+  split
+  · congr 1; funext c'; split
+    · rename_i h; subst h; rw [blast_eq_succ]
+    · rfl
+  · rfl
+
+variable (bs) in
+/-- The blocks' elements from block `c` on, block `c` starting at `start`. -/
+def expandFrom (c start : Nat) : List Elem :=
+  if c < bs.size then
+    (List.range (blen bs c)).map (mkElemFast bs c start) ++ expandFrom (c + 1) (start + blen bs c)
+  else []
+termination_by bs.size - c
+
+theorem expandFrom_eq (c : Nat) :
+    expandFrom bs c (bstart bs c) = (List.range' c (bs.size - c)).flatMap (blockElems bs) := by
+  induction h : bs.size - c generalizing c with
+  | zero =>
+    rw [expandFrom]
+    have : ¬ c < bs.size := by omega
+    simp [this]
+  | succ n ih =>
+    rw [expandFrom]
+    have hc : c < bs.size := by omega
+    have hr : List.range' c (n + 1) = c :: List.range' (c + 1) n := by simp [List.range'_succ]
+    simp only [hc, ↓reduceIte]
+    rw [hr, List.flatMap_cons, ← bstart_succ, ih (c + 1) (by omega)]
+    congr 1
+    simp only [blockElems]
+    exact List.map_congr_left fun a _ => mkElemFast_eq
+
+/-- **The element program, computed in one pass.** -/
+theorem expandFrom_zero (g : DepGraph) : (expandFrom bs 0 0).toArray = (expand bs g).elems := by
+  have h := expandFrom_eq (bs := bs) 0
+  simp only [bstart, offs, List.range_zero, List.map_nil, List.sum_nil, Nat.sub_zero] at h
+  simp [expand, h, List.range_eq_range']
+
+/-! ### Each block's first element, and the block of an element -/
+
+variable (bs) in
+/-- Each block's first element, and the number of elements last. -/
+def startsArr : Array Nat :=
+  (List.range bs.size).foldl (fun acc c => acc.push (acc.back?.getD 0 + blen bs c)) #[0]
+
+theorem startsArr_spec :
+    (startsArr bs).size = bs.size + 1 ∧ ∀ c, c ≤ bs.size → (startsArr bs)[c]? = some (bstart bs c) := by
+  suffices H : ∀ n, n ≤ bs.size →
+      let acc := (List.range n).foldl (fun acc c => acc.push (acc.back?.getD 0 + blen bs c)) #[0]
+      acc.size = n + 1 ∧ ∀ c, c ≤ n → acc[c]? = some (bstart bs c) from H bs.size (Nat.le_refl _)
+  intro n
+  induction n with
+  | zero => intro _; simp [bstart, offs]
+  | succ n ih =>
+    intro hn
+    obtain ⟨hsz, hget⟩ := ih (by omega)
+    simp only [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    refine ⟨by simp [hsz], fun c hc => ?_⟩
+    have hback : ((List.range n).foldl (fun acc c => acc.push (acc.back?.getD 0 + blen bs c)) #[0]).back? =
+        some (bstart bs n) := by
+      rw [Array.back?, hsz]; simpa using hget n (Nat.le_refl _)
+    rw [hback]
+    simp only [Option.getD_some]
+    rcases Nat.lt_or_ge c (n + 1) with hlt | hge
+    · have hne : c ≠ ((List.range n).foldl (fun acc c => acc.push (acc.back?.getD 0 + blen bs c)) #[0]).size := by
+        rw [hsz]; omega
+      rw [Array.getElem?_push]; simp only [hne, ↓reduceIte]; exact hget c (by omega)
+    · have : c = n + 1 := by omega
+      subst this
+      rw [Array.getElem?_push, hsz]; simp [bstart_succ]
+
+/-- Binary search: the last index in `[lo, hi)` whose entry is at most `k`, given that `lo`'s is
+and `hi`'s is not. -/
+def findIn (st : Array Nat) (k lo hi : Nat) : Nat :=
+  if lo + 1 < hi then
+    let mid := (lo + hi) / 2
+    if st[mid]?.getD 0 ≤ k then findIn st k mid hi else findIn st k lo mid
+  else lo
+termination_by hi - lo
+
+theorem findIn_spec (st : Array Nat) (k : Nat) :
+    ∀ lo hi, lo < hi → st[lo]?.getD 0 ≤ k → k < st[hi]?.getD 0 →
+      lo ≤ findIn st k lo hi ∧ findIn st k lo hi < hi ∧
+        st[findIn st k lo hi]?.getD 0 ≤ k ∧ k < st[findIn st k lo hi + 1]?.getD 0 := by
+  intro lo hi
+  induction h : hi - lo using Nat.strongRecOn generalizing lo hi with
+  | _ n ih =>
+    intro hlt hlo hhi
+    rw [findIn]
+    by_cases hc : lo + 1 < hi
+    · simp only [hc, ↓reduceIte]
+      by_cases hm : st[(lo + hi) / 2]?.getD 0 ≤ k
+      · simp only [hm, ↓reduceIte]
+        have := ih (hi - (lo + hi) / 2) (by omega) ((lo + hi) / 2) hi rfl (by omega) hm hhi
+        exact ⟨by omega, this.2.1, this.2.2⟩
+      · simp only [hm, ↓reduceIte]
+        have := ih ((lo + hi) / 2 - lo) (by omega) lo ((lo + hi) / 2) rfl (by omega) hlo (by omega)
+        exact ⟨this.1, by omega, this.2.2⟩
+    · simp only [hc, ↓reduceIte]
+      have : hi = lo + 1 := by omega
+      subst this
+      exact ⟨Nat.le_refl _, by omega, hlo, hhi⟩
+
+/-- The block of element `k` and its index in it, from the blocks' first elements `st` (`startsArr`). -/
+def blockOf (st : Array Nat) (n k : Nat) : Option (Nat × Nat) :=
+  if k < st[n]?.getD 0 then
+    let c := findIn st k 0 n
+    some (c, k - st[c]?.getD 0)
+  else none
+
+/-- **The block of a member is its block.** -/
+theorem blockOf_member {c a : Nat} (hc : c < bs.size) (ha : a < blen bs c) :
+    blockOf (startsArr bs) bs.size (bstart bs c + a) = some (c, a) := by
+  obtain ⟨_, hst⟩ := startsArr_spec (bs := bs)
+  have hn : (startsArr bs)[bs.size]?.getD 0 = bstart bs bs.size := by rw [hst _ (Nat.le_refl _)]; rfl
+  have hk := member_lt hc ha
+  simp only [blockOf, hn, hk, ↓reduceIte]
+  have h0 : (startsArr bs)[0]?.getD 0 ≤ bstart bs c + a := by
+    rw [hst 0 (by omega)]; simp [bstart, offs]
+  obtain ⟨-, hr, hlo, hhi⟩ := findIn_spec (startsArr bs) (bstart bs c + a) 0 bs.size (by omega) h0
+    (by rw [hn]; exact hk)
+  generalize findIn (startsArr bs) (bstart bs c + a) 0 bs.size = r at hr hlo hhi ⊢
+  rw [hst r (by omega)] at hlo
+  rw [hst (r + 1) (by omega)] at hhi
+  simp only [Option.getD_some] at hlo hhi
+  have mono : ∀ {x y : Nat}, x ≤ y → bstart bs x ≤ bstart bs y := fun h => offs_mono (shape bs) h
+  have hrc : r = c := by
+    rcases Nat.lt_trichotomy r c with h | h | h
+    · have := mono (show r + 1 ≤ c by omega); omega
+    · exact h
+    · have h1 := mono (show c + 1 ≤ r by omega)
+      have h2 := bstart_succ (bs := bs) c
+      omega
+  subst hrc
+  rw [hst r (by omega)]
+  simp
+
 end Chan
 
 end

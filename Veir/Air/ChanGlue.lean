@@ -140,17 +140,17 @@ def IProgram.putOrders (ip : IProgram) (ca : ChanAnalysis) (limit : Nat := 64) :
 /-- The ends of one stream, in stream order: each end, the stream position of its first element,
 and its elements. From cursor `c`, the first end whose run reaches past position `m`. Ends cover
 consecutive runs, so for increasing `m` the cursor only moves forward. -/
-def endCursor {α : Type} (ends : Array (Endpoint × Nat × Array α)) (c m : Nat) : Nat := Id.run do
+def endCursor (ends : Array (Endpoint × Nat × Nat)) (c m : Nat) : Nat := Id.run do
   let mut c := c
   while h : c < ends.size do
-    let (_, s, a) := ends[c]
-    if m < s + a.size then break
+    let (_, s, n) := ends[c]
+    if m < s + n then break
     c := c + 1
   return c
 
 /-- The end at cursor `c`, if it covers position `m`: the end `find?` on `s ≤ m < s + count` gives. -/
-def endAt? {α : Type} (ends : Array (Endpoint × Nat × Array α)) (c m : Nat) :
-    Option (Endpoint × Nat × Array α) :=
+def endAt? (ends : Array (Endpoint × Nat × Nat)) (c m : Nat) :
+    Option (Endpoint × Nat × Nat) :=
   match ends[c]? with
   | some e@(_, s, _) => if s ≤ m then some e else none
   | none => none
@@ -197,24 +197,24 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
         throw s!"{name}: puts of events {a.event} and {b.event} feed it with no token path between them; choose an order (D52, putOrders)"
     -- Each end's elements as an array, its first position in the stream, and its count, once:
     -- the element loop below then walks them with a cursor instead of searching.
-    let mut pr : Array (Endpoint × Nat × Array (Option Int)) := #[]
+    let mut pr : Array (Endpoint × Nat × Nat) := #[]
     let mut ps := 0
     for ep in puts do
-      let arr := ep.stream.toArray
-      pr := pr.push (ep, ps, arr)
-      ps := ps + arr.size
-    let mut grs : Array (Array (Endpoint × Nat × Array Int) × Nat) := #[]
+      let n := ep.srcPat.count
+      pr := pr.push (ep, ps, n)
+      ps := ps + n
+    let mut grs : Array (Array (Endpoint × Nat × Nat) × Nat) := #[]
     for slot in slots do
       let gets := list.filter fun ep => !ep.isPut && ep.chan == chan && ep.slot == slot && ep.inst == inst
       for (a, b) in gets.zip gets.tail do
         if !g.reachFast rows a.event b.event then
           throw s!"@{chan}{slot}: gets of events {a.event} and {b.event} read it with no token path between them (D33)"
-      let mut gr : Array (Endpoint × Nat × Array Int) := #[]
+      let mut gr : Array (Endpoint × Nat × Nat) := #[]
       let mut gs := 0
       for ep in gets do
-        let arr := ((ep.dst.filter (!·.2)).map (·.1)).toArray
-        gr := gr.push (ep, gs, arr)
-        gs := gs + arr.size
+        let n := ep.dstPat.count
+        gr := gr.push (ep, gs, n)
+        gs := gs + n
       grs := grs.push (gr, gs)
     let total := grs.foldl (fun acc (_, gs) => max acc gs) ps
     if elems.size + total > maxElems then
@@ -225,7 +225,7 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
     for m in [0:total] do
       pc := endCursor pr pc m
       let src := endAt? pr pc m
-      let mut dsts : List (Option (Endpoint × Nat × Array Int)) := []
+      let mut dsts : List (Option (Endpoint × Nat × Nat)) := []
       for j in [0:grs.size] do
         let gr := grs[j]!.1
         let c := endCursor gr gcs[j]! m
@@ -241,9 +241,9 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
       dstOf := dstOf.push (dsts.map fun d => d.map fun (ep, s, _) => (ep.event, m - s))
       slotName := slotName.push name
       pos := pos.push m
-      srcLoc := srcLoc.push (src.bind fun (ep, s, a) => (a[m - s]?).join.map (ep.buf, ·))
+      srcLoc := srcLoc.push (src.bind fun (ep, s, _) => (ep.srcPat.posOf (m - s)).map (ep.buf, ·))
       srcBuf := srcBuf.push ((src.map (·.1.buf)).getD 0)
-      dstLoc := dstLoc.push (dsts.map fun d => d.bind fun (ep, s, a) => a[m - s]?.map (ep.buf, ·))
+      dstLoc := dstLoc.push (dsts.map fun d => d.bind fun (ep, s, _) => (ep.dstPat.posOf (m - s)).map (ep.buf, ·))
       srcShift := srcShift.push (src.bind (·.1.shiftBy))
       dstShift := dstShift.push (dsts.map fun d => d.bind fun (ep, _, _) => ep.shiftBy)
       srcDyn := srcDyn.push ((src.map (·.1.dynShift)).getD [])

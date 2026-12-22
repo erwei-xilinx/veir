@@ -1,6 +1,7 @@
 module
 
 public import Veir.Air.Instance
+public import Veir.Air.BlockPattern
 
 namespace Veir.Air
 
@@ -63,9 +64,11 @@ structure Endpoint where
   slot : List Int
   /-- The subchannels it feeds (a put) or reads (a get: just its own). -/
   feeds : List (List Int)
-  /-- A put's stream (`none` is a padded zero); empty for a get. -/
-  stream : List (Option Int) := []
-  /-- A get's padded destination positions; empty for a put. -/
+  /-- A put's stream by index (`none` is a padded zero); empty for a get. -/
+  srcPat : PosSrc := .list #[]
+  /-- A get's destination positions by index, its padding left out; empty for a put. -/
+  dstPat : PosSrc := .list #[]
+  /-- A get's padding positions, each marked (written zero, D31); empty for a put. -/
   dst : List (Int × Bool) := []
   buf : Nat
   /-- D54: the `air.channel.issue` whose run-time offset (in elements) is added to every position
@@ -80,7 +83,7 @@ structure Endpoint where
 deriving Inhabited
 
 def Endpoint.count (e : Endpoint) : Nat :=
-  if e.isPut then e.stream.length else (e.dst.filter (!·.2)).length
+  if e.isPut then e.srcPat.count else e.dstPat.count
 
 structure ChanAnalysis where
   endpoints : Std.HashMap Nat Endpoint
@@ -200,8 +203,16 @@ def IProgram.endpointShape (ip : IProgram) (v : Nat) (issue : Option Nat := none
                 dims, padBefore := info.padBefore, padAfter := info.padAfter, shift, shiftBy,
                 inst := c.launchInst, dynShift }
 
-/-- The endpoint of a channel event, from what is known before running: its pattern's positions
-listed. -/
+/-- Every position of a pattern, shifted, is in bounds: from each dimension's extremes, without
+listing them. -/
+def dimsInBounds (t : MemRefType) (ds : List Dim) (shift : Int) : Bool :=
+  if ds.any (·.size == 0) then true else
+  let lo := ds.foldl (fun acc d => acc + min (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
+  let hi := ds.foldl (fun acc d => acc + max (d.offset * d.stride) ((d.offset + (d.size : Int) - 1) * d.stride)) shift
+  t.inBounds lo && t.inBounds hi
+
+/-- The endpoint of a channel event, from what is known before running: its pattern, its
+positions not listed. -/
 def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
     Except String (Option Endpoint) := do
   let some sh ← ip.endpointShape v issue | return none
@@ -209,25 +220,35 @@ def IProgram.endpoint (ip : IProgram) (v : Nat) (issue : Option Nat := none) :
                            slot := sh.slot, feeds := sh.feeds, buf := sh.buf, shiftBy := sh.shiftBy,
                            inst := sh.inst, dynShift := sh.dynShift }
   if let some P := sh.view then
-    return some (if sh.isPut then { base with stream := P.toList.map some }
-                 else { base with dst := P.toList.map (·, false) })
+    return some (if sh.isPut then { base with srcPat := .list (P.map some) }
+                 else { base with dstPat := .list (P.map some) })
   let t := ip.buffers[sh.buf]!.type
   let what := s!"event {v}{pathStr ip.ctxs[v]!.path} (@{sh.chan})"
+  let checked := sh.shiftBy.isNone && sh.dynShift.isEmpty
   if sh.isPut then
+    if sh.padBefore.isEmpty then
+      -- The pattern's positions are not listed; bounds from its extremes (the listing names the
+      -- first position out of bounds).
+      if checked && !dimsInBounds t sh.dims sh.shift then
+        checkBounds t ip.buffers[sh.buf]!.name ((positions sh.dims).map (· + sh.shift))
+      return some { base with srcPat := .dims sh.shift sh.dims }
     let stream := (← srcStream sh.dims sh.padBefore sh.padAfter).map (·.map (· + sh.shift))
-    if sh.shiftBy.isNone && sh.dynShift.isEmpty then
+    if checked then
       checkBounds t ip.buffers[sh.buf]!.name (stream.filterMap id)
-    return some { base with stream }
+    return some { base with srcPat := .list stream.toArray }
   else
-    let dst0 :=
-      if sh.padBefore.isEmpty then (positions sh.dims).map (·, false)
-      else paddedDst 0 (sh.dims.zip ((sh.padBefore.toList.map Int.toNat).zip (sh.padAfter.toList.map Int.toNat)))
-    let dst := dst0.map fun (q, pad) => (q + sh.shift, pad)
     if !sh.padBefore.isEmpty && sh.padBefore.size != sh.dims.length then
       throw s!"{what}: padding rank differs from the pattern's"
-    if sh.shiftBy.isNone && sh.dynShift.isEmpty then
+    if sh.padBefore.isEmpty then
+      if checked && !dimsInBounds t sh.dims sh.shift then
+        checkBounds t ip.buffers[sh.buf]!.name ((positions sh.dims).map (· + sh.shift))
+      return some { base with dstPat := .dims sh.shift sh.dims }
+    let dst0 := paddedDst 0 (sh.dims.zip ((sh.padBefore.toList.map Int.toNat).zip (sh.padAfter.toList.map Int.toNat)))
+    let dst := dst0.map fun (q, pad) => (q + sh.shift, pad)
+    if checked then
       checkBounds t ip.buffers[sh.buf]!.name (dst.map (·.1))
-    return some { base with dst }
+    return some { base with dstPat := .list ((dst.filter (!·.2)).map (some ·.1)).toArray,
+                            dst := dst.filter (·.2) }
 
 /-- D63: a bare pointer's extent is how far its accesses reach: one past the largest position an
 access known before running touches, and at least 1. An access whose positions are not known
@@ -246,7 +267,8 @@ def IProgram.sizeBarePointers (ctx : IRContext OpCode) (ip : IProgram) : IProgra
   for v in [0:ip.prog.events.size] do
     let .ok (some ep) := ip.endpoint v | continue
     if bare.contains ep.buf then
-      let qs := if ep.isPut then ep.stream.filterMap id else ep.dst.map (·.1)
+      let qs := if ep.isPut then ep.srcPat.toList.filterMap id
+        else ep.dst.map (·.1) ++ ep.dstPat.toList.filterMap id
       top := top.insert ep.buf (qs.foldl max (top.getD ep.buf 0))
   let buffers := ip.buffers.mapIdx fun b x =>
     if x.type.unranked then { x with type := { x.type with shape := [(top.getD b 0).toNat + 1] } }

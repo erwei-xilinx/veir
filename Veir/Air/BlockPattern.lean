@@ -146,6 +146,9 @@ def ranges : PosSrc → Nat → Nat → List (Int × Int)
   | dims s ds, lo, hi => (patRanges 0 ds lo hi).map fun r => (r.1 + s, r.2 + s)
   | list ps, lo, hi => ((List.range' lo (hi - lo)).filterMap fun j => (ps[j]?).join).map fun q => (q, q + 1)
 
+/-- Every element's position, listed (for what needs them all: bare pointers' extents). -/
+def toList (P : PosSrc) : List (Option Int) := (List.range P.count).map P.posOf
+
 /-- **Every position of the interval is in its ranges.** -/
 theorem ranges_cov (P : PosSrc) {lo hi j : Nat} {q : Int} (h1 : lo ≤ j) (h2 : j < hi)
     (h : P.posOf j = some q) : Chan.Cov (P.ranges lo hi) q := by

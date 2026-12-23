@@ -844,6 +844,178 @@ theorem prune_ana {lo hi : Nat} {ss : List Stmt} (h : WFL lo hi ss) {env' : Env}
     ∀ u v, DepGraph.Reach (G st') u v ↔ DepGraph.Reach (H st') u v :=
   prune_sameReach (mdown_ana ss) (ok_ana h) (inv_empty _) hx
 
+/-! ### The loop decision does not depend on what outer tokens are claimed to wait for
+
+When an outer loop's body is analysed again (its yield does not wait for its iteration argument),
+the claims differ from the first analysis only in what tokens defined before the body wait for.
+`agreeL`: claims that agree on whether each token from `L` on is waited for stay in agreement
+through the analysis. So every inner loop takes the same decision in both analyses
+(`loop_decision_agree`), and an implementation may keep the decision of the first. -/
+
+/-- `M` and `M'` agree on whether each token from `L` on is claimed. -/
+def Agree (L : Nat) (M M' : Nat → List Nat) : Prop := ∀ t a, L ≤ a → (a ∈ M t ↔ a ∈ M' t)
+
+theorem agree_setM {L : Nat} {M M' : Nat → List Nat} (h : Agree L M M') (x : Nat) {S S' : List Nat}
+    (hS : ∀ a, L ≤ a → (a ∈ S ↔ a ∈ S')) : Agree L (setM M x S) (setM M' x S') := by
+  intro t a ha
+  by_cases htx : t = x
+  · subst htx; rw [setM_self, setM_self]; exact hS a ha
+  · rw [setM_ne _ htx, setM_ne _ htx]; exact h t a ha
+
+theorem mem_meet_iff {M : Nat → List Nat} {ys : List Nat} {a : Nat} :
+    a ∈ meet M ys ↔ ∃ y0 rest, ys = y0 :: rest ∧ (a = y0 ∨ a ∈ M y0) ∧
+      ∀ y ∈ rest, a = y ∨ a ∈ M y := by
+  cases ys with
+  | nil => simp [meet]
+  | cons y0 rest =>
+    simp only [meet, List.mem_filter, List.mem_cons, List.all_eq_true, Bool.or_eq_true, beq_iff_eq,
+      List.contains_iff_mem, List.cons.injEq]
+    constructor
+    · rintro ⟨h0, h1⟩; exact ⟨y0, rest, ⟨rfl, rfl⟩, h0, h1⟩
+    · rintro ⟨_, _, ⟨rfl, rfl⟩, h0, h1⟩; exact ⟨h0, h1⟩
+
+mutual
+theorem agreeS {L lo hi : Nat} (hL : L ≤ lo) {M M' : Nat → List Nat} (h : Agree L M M') :
+    ∀ {s : Stmt}, WFS lo hi s → Agree L (anaS M s) (anaS M' s)
+  | .ev x deps, _ => by
+    simp only [anaS]
+    refine agree_setM h x fun a ha => ?_
+    simp only [List.mem_filter, List.mem_append, List.mem_flatMap]
+    constructor
+    · rintro ⟨h1 | ⟨d, hd, had⟩, h2⟩
+      · exact ⟨Or.inl h1, h2⟩
+      · exact ⟨Or.inr ⟨d, hd, (h d a ha).mp had⟩, h2⟩
+    · rintro ⟨h1 | ⟨d, hd, had⟩, h2⟩
+      · exact ⟨Or.inl h1, h2⟩
+      · exact ⟨Or.inr ⟨d, hd, (h d a ha).mpr had⟩, h2⟩
+  | .br x regions yields, hw => by
+    obtain ⟨h1, _, _⟩ := hw
+    have hR := agreeR hL h h1
+    simp only [anaS]
+    refine agree_setM hR x fun a ha => ?_
+    simp only [List.mem_filter, mem_meet_iff]
+    constructor
+    · rintro ⟨⟨y0, rest, he, h0, hr⟩, hx⟩
+      refine ⟨⟨y0, rest, he, ?_, fun y hy => ?_⟩, hx⟩
+      · rcases h0 with h0 | h0
+        · exact Or.inl h0
+        · exact Or.inr ((hR y0 a ha).mp h0)
+      · rcases hr y hy with h0 | h0
+        · exact Or.inl h0
+        · exact Or.inr ((hR y a ha).mp h0)
+    · rintro ⟨⟨y0, rest, he, h0, hr⟩, hx⟩
+      refine ⟨⟨y0, rest, he, ?_, fun y hy => ?_⟩, hx⟩
+      · rcases h0 with h0 | h0
+        · exact Or.inl h0
+        · exact Or.inr ((hR y0 a ha).mpr h0)
+      · rcases hr y hy with h0 | h0
+        · exact Or.inl h0
+        · exact Or.inr ((hR y a ha).mpr h0)
+  | .loop x arg init body yield, hw => by
+    obtain ⟨h1, _, h3, _, _⟩ := hw
+    have hA : ∀ a, L ≤ a → (a ∈ (init :: M init).filter (· < arg) ↔
+        a ∈ (init :: M' init).filter (· < arg)) := by
+      intro a ha
+      simp only [List.mem_filter, List.mem_cons]
+      constructor
+      · rintro ⟨h0 | h0, h2⟩
+        · exact ⟨Or.inl h0, h2⟩
+        · exact ⟨Or.inr ((h init a ha).mp h0), h2⟩
+      · rintro ⟨h0 | h0, h2⟩
+        · exact ⟨Or.inl h0, h2⟩
+        · exact ⟨Or.inr ((h init a ha).mpr h0), h2⟩
+    have hMA := agreeL (Nat.le_trans hL (Nat.le_succ_of_le h1)) (agree_setM h arg hA) h3
+    have hM0 := agreeL (Nat.le_trans hL (Nat.le_succ_of_le h1))
+      (agree_setM h arg (S := []) (S' := []) fun _ _ => Iff.rfl) h3
+    have hdec := hMA yield arg (Nat.le_trans hL h1)
+    simp only [anaS]
+    by_cases hc : (arg == yield || (anaL (setM M arg ((init :: M init).filter (· < arg))) body yield).contains arg) = true
+    · have hc' : (arg == yield || (anaL (setM M' arg ((init :: M' init).filter (· < arg))) body yield).contains arg) = true := by
+        simp only [Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] at hc ⊢
+        rcases hc with hc | hc
+        · exact Or.inl hc
+        · exact Or.inr (hdec.mp hc)
+      simp only [hc, hc', ↓reduceIte]
+      refine agree_setM hMA x fun a ha => ?_
+      have hAa := hA a ha
+      simp only [List.mem_filter] at hAa ⊢
+      exact ⟨fun ⟨h0, h2⟩ => ⟨hAa.mp h0, h2⟩, fun ⟨h0, h2⟩ => ⟨hAa.mpr h0, h2⟩⟩
+    · have hc' : ¬ (arg == yield || (anaL (setM M' arg ((init :: M' init).filter (· < arg))) body yield).contains arg) = true := by
+        simp only [Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] at hc ⊢
+        intro hc'; apply hc
+        rcases hc' with hc' | hc'
+        · exact Or.inl hc'
+        · exact Or.inr (hdec.mpr hc')
+      simp only [Bool.not_eq_true] at hc hc'
+      simp only [hc, hc', Bool.false_eq_true, ↓reduceIte]
+      exact agree_setM hM0 x fun _ _ => Iff.rfl
+  | .par x init body yield, hw => by
+    obtain ⟨_, h2, _, _⟩ := hw
+    simp only [anaS]
+    refine agree_setM (agreeL hL h h2) x fun a ha => ?_
+    simp only [List.mem_filter, List.mem_cons]
+    constructor
+    · rintro ⟨h0 | h0, h2⟩
+      · exact ⟨Or.inl h0, h2⟩
+      · exact ⟨Or.inr ((h init a ha).mp h0), h2⟩
+    · rintro ⟨h0 | h0, h2⟩
+      · exact ⟨Or.inl h0, h2⟩
+      · exact ⟨Or.inr ((h init a ha).mpr h0), h2⟩
+  | .loopAt .., hw => hw.elim
+  | .parAt .., hw => hw.elim
+termination_by structural s => s
+theorem agreeL {L lo hi : Nat} (hL : L ≤ lo) {M M' : Nat → List Nat} (h : Agree L M M') :
+    ∀ {ss : List Stmt}, WFL lo hi ss → Agree L (anaL M ss) (anaL M' ss)
+  | [], _ => h
+  | s :: rest, hw => by
+    obtain ⟨mid, h1, h2⟩ := hw
+    exact agreeL (Nat.le_trans hL (wfS_le h1)) (agreeS hL h h1) h2
+termination_by structural ss => ss
+theorem agreeR {L lo hi : Nat} (hL : L ≤ lo) {M M' : Nat → List Nat} (h : Agree L M M') :
+    ∀ {rs : List (List Stmt)}, WFR lo hi rs → Agree L (anaR M rs) (anaR M' rs)
+  | [], _ => h
+  | r :: rs, hw => by
+    obtain ⟨mid, h1, h2⟩ := hw
+    exact agreeR (Nat.le_trans hL (wfL_le h1)) (agreeL hL h h1) h2
+termination_by structural rs => rs
+end
+
+/-- **A loop's decision is the same under claims that agree from `L` on.** Two analyses of the
+same loop whose claims agree on every token from `L` on (`L` at most the loop's start), for
+example a first analysis of an enclosing loop's body and its second one, decide alike whether
+the yield waits for the iteration argument. -/
+theorem loop_decision_agree {L lo hi x arg init yield : Nat} {body : List Stmt}
+    (hw : WFS lo hi (.loop x arg init body yield)) (hL : L ≤ lo) {M M' : Nat → List Nat}
+    (h : Agree L M M') :
+    (arg ∈ anaL (setM M arg ((init :: M init).filter (· < arg))) body yield ↔
+      arg ∈ anaL (setM M' arg ((init :: M' init).filter (· < arg))) body yield) := by
+  obtain ⟨h1, _, h3, _, _⟩ := hw
+  have hA : ∀ a, L ≤ a → (a ∈ (init :: M init).filter (· < arg) ↔
+      a ∈ (init :: M' init).filter (· < arg)) := by
+    intro a ha
+    simp only [List.mem_filter, List.mem_cons]
+    constructor
+    · rintro ⟨h0 | h0, h2⟩
+      · exact ⟨Or.inl h0, h2⟩
+      · exact ⟨Or.inr ((h init a ha).mp h0), h2⟩
+    · rintro ⟨h0 | h0, h2⟩
+      · exact ⟨Or.inl h0, h2⟩
+      · exact ⟨Or.inr ((h init a ha).mpr h0), h2⟩
+  exact agreeL (Nat.le_trans hL (Nat.le_succ_of_le h1)) (agree_setM h arg hA) h3 yield arg
+    (Nat.le_trans hL h1)
+
+/-- The two analyses of a loop body differ only in the iteration argument's claim, which names
+tokens before the loop: they agree from the body on. -/
+theorem agree_reanalysis (M : Nat → List Nat) (arg : Nat) (A : List Nat) (hA : ∀ a ∈ A, a < arg) :
+    Agree (arg + 1) (setM M arg A) (setM M arg []) := by
+  intro t a ha
+  by_cases htx : t = arg
+  · subst htx; rw [setM_self, setM_self]
+    constructor
+    · intro h; have := hA a h; omega
+    · intro h; cases h
+  · rw [setM_ne _ htx, setM_ne _ htx]
+
 /-! ### Examples (AIR-043) -/
 
 /-- `/tmp/air043/min2.mlir`: `%6 = wait_all [%1, %5]`, `%5` an `scf.if` whose then region waits

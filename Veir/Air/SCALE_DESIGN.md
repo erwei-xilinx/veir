@@ -98,6 +98,65 @@ complete execution fires `y` before `x`. On chunks, the certificate is on the ch
 certified on the expanded execution (`witness_soundE`). A pair without a certificate is not
 printed; before this, pairs ordered through a path the bounded `labelReach` misses were printed.
 
+## 2b. Phase 1b: chunks built from patterns, not from elements (design, 2026-12-22)
+
+**Why.** Phase 1 chunks the element model after building it: every endpoint lists its positions
+(`Endpoint.stream`, `dst`, `IProgram.staticDma`), `chanModel` makes 13 arrays of one entry per
+element, `ChanModel.chunking` groups them and `validB` checks the grouping element by element. On a
+2560x4096 GEMV (5762 events, 23.6M elements, 2080 chunks) the checks on chunks take 13 ms; `races`
+takes 51 s and 10.8 GB, all of it per element: building the model, the chunks' footprints and
+condition (one pass over the members, `chunkSummary`), and D82's second `chunking` and `validB`.
+`run` then executes the expanded trace element by element.
+
+**Idea.** A chunk is a run of a stream's indices where the put and every slot's get stay the same
+and padding does not change. Its boundaries are the endpoints' boundaries, so there are about as
+many chunks as endpoints. Each endpoint keeps its pattern (`EpShape`: dims, padding, shift; a view
+as its listed positions), and member `j` of a chunk lies at the pattern's position of index
+`first + j`. The model is built per chunk, and the element program is only a definition.
+
+**What is proven.**
+1. A chunk description `D` (per chunk: put, gets, buffering, previous chunk, member count, and the
+   source and destination patterns with their first index) defines the element program
+   `expand D` and the chunking `chunkingOf D`. `valid_expand : Valid (expand D) (chunkingOf D)` by
+   construction, and `chunked (expand D) (chunkingOf D) = chunkProg D`, which is what is computed.
+   Every phase 1 theorem then applies with `p := expand D`; `validB` is no longer run.
+2. A chunk's footprint from its patterns over an index interval, as ranges (a partial first row,
+   whole blocks, a partial last row; `dimRuns` for each), covering every member's
+   (`chunkPatFp_cov`). Linear in the pattern's rank, not in the members.
+3. The chunk condition from the patterns: members touch the stream slot only at their own element
+   (true of the member footprints by their definition), and their other buffers are the endpoint's
+   (`(buffer, writes)` per endpoint, not per member).
+4. D82's transfer ends from the chunks directly (one representative per chunk, as now, without
+   recomputing the chunking).
+
+**Trusted, as before.** The extraction from IR: `Instance.lean`, `Channels.lean`, and the chunk
+description built in `ChanGlue.lean` in place of the element arrays.
+
+**Fallback.** An endpoint whose positions are known only as a list (a view, `IProgram.viewPos`)
+or a run-time shift (D23: the whole buffer) is a pattern of its own kind; anything the pattern
+code does not cover builds the element model as now.
+
+**Not in this phase: `run`'s values.** `run` executes the expanded trace on a memory of one entry
+per position, so a 10M-element input stays 10M entries. Values per chunk need a memory of ranges
+(a range copied from a range, opaque values per range) and a theorem that executing chunks gives
+the element execution's memory (phase 1c).
+
+**Acceptance.** Outputs unchanged on lit (`Test/Air`) and on the corpus runs that complete today;
+the GEMV above in seconds and well under 1 GB; the corpus inputs `races` gives no verdict for
+within 120 s, counted before and after.
+
+**Status (2026-12-23): implemented, except `run`'s values.** `ChanBlock.lean` (`valid_expand`,
+`chunked_expand`, `wfB_expand`, `expandFrom_zero`, `startsArr_spec`, `blockOf_member`),
+`BlockPattern.lean` (`getElem?_positionsFrom`, `patRanges_cov`, `PosSrc.ranges_cov`), `GlueBlock.lean`
+(`blockRFp_cov`, `condBR_of_blocks`, `blocks_sound`, `blocks_deadlock`, `blocks_outcome`), all
+proven. Endpoints and static DMAs keep their patterns; `ChanModel` is built by blocks and reads an
+element's data from its block; `IProgram.blockVerdict` decides on the blocks and uses the element
+model only to name races, within `maxElems`. D82's check compares a single-position access with
+its positions only (`tokRaceFree_of_tokRaceFreeCB`). The 2560x4096 GEMV: `races` 89 s and 12 GB ->
+0.8 s and 108 MB. The 182 captured inputs, `run` before and after air-dependency, 120 s per run:
+about 95 min -> about 5 min (6 jobs). Not done: `run` past `maxElems` (phase 1c), and views, whose
+positions are still listed per instance.
+
 ## 3. Phase 2: certificates instead of instantiation (cause 2)
 
 In the manner of proof-carrying code (Necula, POPL 1997): an untrusted *certificate generator*

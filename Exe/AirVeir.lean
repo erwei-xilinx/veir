@@ -409,14 +409,14 @@ def orderDesc (o : List (StreamKey × List Nat)) : String :=
     if evs.length > 1 then some s!"@{c}: events {evs}" else none)
 
 /-- D82: the pairs of events that conflict, are not the two ends of a transfer, and that no token
-path orders (`TokRace.tokRaceFree_of_tokRaceFreeB`, `tokRaceFree_of_compact`), with the compacted
+path orders (`TokRace.tokRaceFree_of_tokRaceFreeCB`, `tokRaceFree_of_compact`), with the compacted
 event footprints. -/
 def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array (List RAcc)) :
     List (Nat × Nat) × (Nat → List RAcc) := Id.run do
   let p := ip.prog
   let n := p.graph.size
   -- D82: events ordered only through a channel are not ordered. Every conflicting pair, other
-  -- than the two ends of a transfer, needs a token path (TokRace.tokRaceFree_of_tokRaceFreeB).
+  -- than the two ends of a transfer, needs a token path (TokRace.tokRaceFree_of_tokRaceFreeCB).
   -- Each event's footprint, as ranges: what it touches itself, its channel pattern's positions
   -- (`IProgram.shapeAccess`: a get's padding included, the whole buffer when only known when it
   -- runs), and the results its start and finish read and write. Covering more is safe here.
@@ -444,8 +444,13 @@ def d82Races (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (fps0 : Array 
     endsSet := (endsSet.insert (w, i)).insert (i, w)
   let ex : Nat → Nat → Bool := fun u v => endsSet.contains (u, v)
   let nb := 1 + (List.range n).foldl (fun m v => (fpE v).foldl (fun m a => max m a.buf) m) 0
-  -- `tokRaceFreeB` is these pairs being none, every footprint's buffer below `nb` (true here).
-  return ((tokRaces p.graph fpE ex nb).eraseDups, fpE)
+  -- `tokRaceFreeCB` is these pairs being none, every footprint's buffer below `nb` (true here):
+  -- an access of single positions is compared with the events at those positions only.
+  -- The indexes once (`tokCands` is `tokCandsOf` of them).
+  let pts := ptIdx p.graph.size fpE
+  let rng := bufIdx p.graph.size (fun v => (fpE v).filter fun a => !a.ranges.all isPt) nb
+  let all := bufIdx p.graph.size fpE nb
+  return ((tokRacesWith p.graph fpE ex (tokCandsOf pts rng all)).eraseDups, fpE)
 
 def cmdRun (args : Args) (file : String) : IO Unit := do
   let (ctx, top) ← load args file
@@ -751,7 +756,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
             let buffer := if a.buf == ip.slotBuf then "an element in flight"
               else if a.buf == ip.resultBuf then "the results of an event"
               else ip.buffers[a.buf]!.name
-            some s!"  race: {kind} on {buffer} element {q} between {eventAt u} and {eventAt v}: ordered only through a channel, with no token path between them (D82, TokRace.tokRaceFree_of_tokRaceFreeB, tokRaceFree_of_compact)"
+            some s!"  race: {kind} on {buffer} element {q} between {eventAt u} and {eventAt v}: ordered only through a channel, with no token path between them (D82, TokRace.tokRaceFree_of_tokRaceFreeCB, tokRaceFree_of_compact)"
           else none
         if let some m := msg then out := out ++ [m]
   return out

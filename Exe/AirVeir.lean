@@ -464,7 +464,8 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
     let orders ← match ip.putOrders ca with
       | .ok os => pure os
       | .error e => do IO.println s!"@{name}: not covered: {e}"; continue
-    let (fps0, _) := ip.footprintsR ctx.raw
+    -- Computed when a model is small enough to run.
+    let fpsT : Thunk (Array (List RAcc)) := Thunk.mk fun _ => (ip.footprintsR ctx.raw).1
     let eventAt (v : Nat) := s!"event {v}{pathStr ip.ctxs[v]!.path} ({eventName ctx.raw ip.prog.events[v]!})"
     -- D52: one model per order of the puts no token orders; the program's executions are all of
     -- theirs.
@@ -476,12 +477,19 @@ def cmdRun (args : Args) (file : String) : IO Unit := do
       let cm ← match ip.chanModel ca o with
         | .ok cm => pure cm
         | .error e => do header := header <|> some s!"not covered: {e}"; continue
+      -- The values are computed element by element: past maxElems, nothing to compute them with.
+      if cm.nElems > maxElems then
+        -- Deadlock is still decided on the blocks (no footprints needed: `blocks_deadlock`).
+        let cv := ip.blockVerdict ca cm #[] (checkRaces := false)
+        if cv.completes == some false then
+          header := header <|> some s!"deadlocks{tag} (see `races`)"
+        else
+          header := header <|> some s!"not covered: more than {maxElems} elements in transfers: too large to run element by element{tag}"
+        continue
+      let fps0 := fpsT.get
       let cv := ip.blockVerdict ca cm fps0
       if let some why := cv.refused then
         header := header <|> some s!"not covered: {why}{tag}"; continue
-      if cv.completes == some true && cm.nElems > maxElems then
-        header := header <|> some s!"not covered: more than {maxElems} elements in transfers: too large to run element by element{tag}"
-        continue
       match cv.completes with
       | some false => header := header <|> some s!"deadlocks{tag} (see `races`)"
       | none => header := header <|> some s!"internal error: the proposed execution failed its check{tag}"

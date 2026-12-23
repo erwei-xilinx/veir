@@ -98,6 +98,7 @@ is wrong; the replacement is pending or recorded).
 | D83 | A channel op's indices name a subchannel that exists: each index of a put within the channel's `size`, each index of a get within its `broadcast_shape` (`size` when it has none). An index outside names no subchannel and the program is not valid AIR; it is refused, not run as a get no put feeds | ✅ 2026-12-12 ("A": out-of-range = invalid) | `channelInstance` | — |
 | D84 | Refinement of D22/D22b: a `func.call` reads and writes only the elements of the memrefs it is passed (all of them, read and written), when their positions are known before running: its callee reaches memory only through them (upstream: an access outside a memref's elements is undefined). Operands whose positions are not known stay whole buffers | ✅ 2026-12-13 ("as recommended") | `elementwiseOp` (`opKind` `.elementwise`) | footprints; `deterministic` (framing) |
 | D85 | Extension of D58: `air.device_issue_count = 0` (an op whose starts `air-dma-to-channel` cannot count: a run-time trip count, or a condition around a start in a loop) makes the tagged op as many transfers as the `air.channel.issue`s of its id that run in its launch instance, in order, each started by the next issue; its token waits for all of them, as D58's | ✅ 2026-12-13 ("as recommended") | `instantiate` (counts the issues, then instantiates again), `channelInstance` | `Chan.*` theorems |
+| D86 | What waiting on a token guarantees in every execution, for a pass that drops a dependency another one implies (`air-dependency-canonicalize`): an async op's token, everything its dependencies' tokens guarantee and those tokens; a branch op's token (`scf.if`, `scf.index_switch`, `affine.if`), only what the token every region yields guarantees, in each region; an `scf.for` iteration argument, its initial token's guarantee, kept from one iteration to the next only where the yielded token waits for the iteration argument (D26), else only what the yield waits for too; the loop's token, what its iteration argument guarantees; an `scf.parallel`'s token, its initial token and what that guarantees. A dependency may be dropped only when another dependency of the same op guarantees it. A union of all regions' edges, or a loop assumed to wait for its initial token in every iteration, is not such a guarantee (AIR-043) | ✅ 2026-12-23 ("可以": branch = intersection over regions; loop per D26) | — (static, `TokPrune`) | `TokPrune.*` theorems |
 | D80 | `scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in any order, overlapping or one at a time (D27 said all at once). Run one at a time in an order, each iteration waits for the blocking ops of the iterations before it, so a program must complete in every such order: a blocking op that needs an event of another iteration of a loop it is in, or of another loop's iteration that in turn waits, deadlocks in some order. Concurrency is only `air.herd`'s and `air.segment`'s (D37) | ✅ 2026-12-10 (from the upstream-draft review: AIR's loops follow upstream's meaning) | `Veir.Air.Permute` (`serialize`, `Gss`, `gssOkB`), `Exe/AirVeir.lean` (`d80Lines`) | `Chan.d80_free`, `Chan.d80_free_chunked`, `Chan.d80_deadlock`, `Chan.d80_deadlock_chunked`, `Chan.serialize_completes` |
 
 ## D1. Blocking `air.wait_all` ✅
@@ -707,3 +708,17 @@ gives starts it cannot count, and count 0. The tagged op is then as many transfe
 issue, its token waiting for all of them (as D58). VeIR counts the issues in a first
 instantiation and instantiates again with that count. Test: `Test/Air/d85.mlir` (D58's input
 with count 0 gives D58's outcome).
+
+
+## D86. What a token guarantees, statically (✅ 2026-12-23)
+
+`air-dependency-canonicalize` drops a dependency of an op when another dependency of the op already
+waits for it. Before 2026-12-23 it decided this on one graph holding every region of every branch op
+and every iteration of a loop at once, so a path through one region removed an edge the other regions
+need (AIR-043: `wait_all [%1, %if]` became `[%if, %if]`, wrong when the region taken does not wait for
+`%1`), and an iteration argument was taken to wait for the loop's initial token in every iteration,
+which by D26 it does only when each yield waits for the iteration argument. Decided: a dependency may
+be dropped only when another dependency guarantees it in every execution, with the guarantee of each
+token as in the table row: a branch op's token guarantees only what every region's yield does, and a
+loop's carried token keeps its initial token's guarantee only through yields that wait for it. The
+model and theorems are `Veir/Air/TokPrune.lean`. Pruning keeps every execution's order.

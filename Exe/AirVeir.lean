@@ -12,6 +12,7 @@ import Veir.Air.TokRace
 import Veir.Air.Permute
 import Veir.Air.GlueBlock
 import Veir.Air.Derive
+import Veir.Air.TokPrune
 import Veir.Air.ArgSplit
 -- Proofs no command uses: imported so that every build checks them.
 import Veir.Air.GlueFacts
